@@ -9,26 +9,17 @@ $ErrorActionPreference = "Stop"
 
 $Repo = "SongZcode/codex-downgrade-watch"
 $Asset = "codex-downgrade-watch-windows-amd64.exe"
-$ApiUrl = "https://api.github.com/repos/$Repo/releases/latest"
-
-Write-Host "正在获取 codex-downgrade-watch 最新版本..." -ForegroundColor Cyan
-$Rel = Invoke-RestMethod -Uri $ApiUrl -Headers @{ "User-Agent" = "codex-downgrade-watch-installer" }
-$Tag = $Rel.tag_name
-$BinAsset = $Rel.assets | Where-Object { $_.name -eq $Asset } | Select-Object -First 1
-$SumAsset = $Rel.assets | Where-Object { $_.name -eq "SHA256SUMS.txt" } | Select-Object -First 1
-if (-not $BinAsset) {
-    throw "未在发布页 $Tag 中找到 $Asset"
-}
+$BaseUrl = "https://github.com/$Repo/releases/latest/download"
 
 $TmpDir = Join-Path $env:TEMP ("cdw-install-" + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $TmpDir | Out-Null
 try {
     $BinPath = Join-Path $TmpDir $Asset
-    Write-Host "正在下载 $Tag ($Asset)..." -ForegroundColor Cyan
-    Invoke-WebRequest -Uri $BinAsset.browser_download_url -OutFile $BinPath -UseBasicParsing
+    Write-Host "正在下载最新版 codex-downgrade-watch ($Asset)..." -ForegroundColor Cyan
+    Invoke-WebRequest -Uri "$BaseUrl/$Asset" -OutFile $BinPath -UseBasicParsing
 
-    if ($SumAsset) {
-        $SumsRaw = (Invoke-WebRequest -Uri $SumAsset.browser_download_url -UseBasicParsing).Content
+    try {
+        $SumsRaw = (Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -UseBasicParsing).Content
         $Line = ($SumsRaw -split "`n") | Where-Object { $_ -match "\s+\*?$([regex]::Escape($Asset))\s*$" } | Select-Object -First 1
         if ($Line) {
             $WantHash = ($Line.Trim() -split "\s+")[0].ToLowerInvariant()
@@ -38,6 +29,8 @@ try {
             }
             Write-Host "SHA256 校验通过 ($($GotHash.Substring(0,12))...)" -ForegroundColor Green
         }
+    } catch {
+        if ($_.Exception.Message -like "*SHA256 校验失败*") { throw }
     }
 
     $InstallArgs = @("install", "--daemon")

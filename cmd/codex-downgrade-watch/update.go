@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -20,15 +19,6 @@ import (
 )
 
 const githubRepoSlug = "SongZcode/codex-downgrade-watch"
-
-type ghRelease struct {
-	TagName string `json:"tag_name"`
-	HTMLURL string `json:"html_url"`
-	Assets  []struct {
-		Name               string `json:"name"`
-		BrowserDownloadURL string `json:"browser_download_url"`
-	} `json:"assets"`
-}
 
 func expectedReleaseAssetName(goos, goarch string) string {
 	name := fmt.Sprintf("codex-downgrade-watch-%s-%s", goos, goarch)
@@ -64,6 +54,48 @@ func compareSemver(a, b string) int {
 	return 0
 }
 
+// resolveLatestReleaseTag resolves the latest GitHub Release tag via the
+// web redirect endpoint (`github.com/<repo>/releases/latest`), completely
+// avoiding `api.github.com` 60 req/hr rate limits on shared VPN exit IPs.
+func resolveLatestReleaseTag(client *http.Client) (tag, releaseURL string, err error) {
+	noRedirectClient := *client
+	noRedirectClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	latestURL := "https://github.com/" + githubRepoSlug + "/releases/latest"
+	req, err := http.NewRequest(http.MethodHead, latestURL, nil)
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("User-Agent", "codex-downgrade-watch/"+appVersion)
+	resp, err := noRedirectClient.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	_ = resp.Body.Close()
+
+	loc := strings.TrimSpace(resp.Header.Get("Location"))
+	if loc == "" && resp.StatusCode >= 200 && resp.StatusCode < 400 && resp.Request != nil && resp.Request.URL != nil {
+		loc = resp.Request.URL.String()
+	}
+	const marker = "/releases/tag/"
+	idx := strings.Index(loc, marker)
+	if idx < 0 {
+		return "", "", fmt.Errorf("无法解析最新版本重定向地址 (HTTP %d, Location=%q)", resp.StatusCode, loc)
+	}
+	tag = strings.TrimSpace(loc[idx+len(marker):])
+	if q := strings.IndexAny(tag, "?#/"); q >= 0 {
+		tag = tag[:q]
+	}
+	if tag == "" {
+		return "", "", fmt.Errorf("解析到的最新版本号为空")
+	}
+	if strings.HasPrefix(loc, "/") {
+		loc = "https://github.com" + loc
+	}
+	return tag, loc, nil
+}
+
 func runUpdate(args []string) error {
 	fs := flag.NewFlagSet("update", flag.ExitOnError)
 	codexHome := fs.String("codex-home", defaultCodexHome(), "Codex home directory")
@@ -78,58 +110,33 @@ func runUpdate(args []string) error {
 		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
 	}
 	client := &http.Client{Timeout: 30 * time.Second, Transport: transport}
-	req, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/"+githubRepoSlug+"/releases/latest", nil)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "codex-downgrade-watch/"+appVersion)
 
-	resp, err := client.Do(req)
+	latest, htmlURL, err := resolveLatestReleaseTag(client)
 	if err != nil {
 		return fmt.Errorf("检查更新失败（请确认网络可访问 GitHub）: %w", err)
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("GitHub API 返回 HTTP %d", resp.StatusCode)
-	}
-	var rel ghRelease
-	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
-		return fmt.Errorf("解析版本信息失败: %w", err)
-	}
 
-	latest := strings.TrimSpace(rel.TagName)
 	cmp := compareSemver(appVersion, latest)
 	if cmp >= 0 && !*force {
 		fmt.Printf("✅ 当前已是最新版本 (v%s)。\n", appVersion)
 		return nil
 	}
-	fmt.Printf("发现新版本: %s -> %s (%s)\n", "v"+appVersion, latest, rel.HTMLURL)
+	fmt.Printf("发现新版本: v%s -> %s (%s)\n", appVersion, latest, htmlURL)
 	if *checkOnly {
 		fmt.Println("运行 `codex-downgrade-watch update` 即可一键升级。")
 		return nil
 	}
 
 	wantAsset := expectedReleaseAssetName(runtime.GOOS, runtime.GOARCH)
-	var binURL, sumsURL string
-	for _, a := range rel.Assets {
-		switch a.Name {
-		case wantAsset:
-			binURL = a.BrowserDownloadURL
-		case "SHA256SUMS.txt":
-			sumsURL = a.BrowserDownloadURL
-		}
-	}
-	if binURL == "" {
-		return fmt.Errorf("发布页 %s 中未找到适配当前平台的资产 %s", latest, wantAsset)
-	}
+	baseDownload := fmt.Sprintf("https://github.com/%s/releases/download/%s", githubRepoSlug, latest)
+	binURL := baseDownload + "/" + wantAsset
+	sumsURL := baseDownload + "/SHA256SUMS.txt"
 
 	// Download SHA256SUMS.txt first for integrity verification.
 	var expectedHash string
-	if sumsURL != "" {
-		if sResp, sErr := client.Get(sumsURL); sErr == nil {
+	if sResp, sErr := client.Get(sumsURL); sErr == nil {
+		if sResp.StatusCode == http.StatusOK {
 			rawSums, _ := io.ReadAll(io.LimitReader(sResp.Body, 128*1024))
-			_ = sResp.Body.Close()
 			for _, line := range strings.Split(string(rawSums), "\n") {
 				fields := strings.Fields(line)
 				if len(fields) >= 2 && strings.TrimPrefix(fields[1], "*") == wantAsset {
@@ -138,6 +145,7 @@ func runUpdate(args []string) error {
 				}
 			}
 		}
+		_ = sResp.Body.Close()
 	}
 
 	fmt.Printf("正在下载 %s ...\n", wantAsset)
@@ -148,7 +156,7 @@ func runUpdate(args []string) error {
 	}
 	defer bResp.Body.Close()
 	if bResp.StatusCode != http.StatusOK {
-		return fmt.Errorf("下载资产返回 HTTP %d", bResp.StatusCode)
+		return fmt.Errorf("下载资产 %s 返回 HTTP %d（Release 资产可能仍在构建中，请稍候 1 分钟重试）", wantAsset, bResp.StatusCode)
 	}
 
 	tmpDir, err := os.MkdirTemp("", "cdw-update-*")

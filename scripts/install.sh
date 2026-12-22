@@ -31,23 +31,15 @@ case "$ARCH" in
 esac
 
 ASSET="codex-downgrade-watch-${OS}-${ARCH}"
-API_URL="https://api.github.com/repos/${REPO}/releases/latest"
+BASE_URL="https://github.com/${REPO}/releases/latest/download"
 
-echo "正在获取 codex-downgrade-watch 最新版本 (${OS}/${ARCH})..."
-TAG="$(curl -fsSL -H 'Accept: application/vnd.github+json' "$API_URL" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-if [ -z "$TAG" ]; then
-  echo "获取最新版本失败，请确认网络可访问 GitHub。" >&2
-  exit 1
-fi
-
-BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 BIN_PATH="${TMP_DIR}/${ASSET}"
 SUMS_PATH="${TMP_DIR}/SHA256SUMS.txt"
 
-echo "正在下载 ${TAG} (${ASSET})..."
+echo "正在下载最新版 codex-downgrade-watch (${ASSET})..."
 curl -fsSL "${BASE_URL}/${ASSET}" -o "$BIN_PATH"
 
 if curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$SUMS_PATH" 2>/dev/null; then
