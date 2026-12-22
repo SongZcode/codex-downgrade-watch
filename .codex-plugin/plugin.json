@@ -1,7 +1,7 @@
 {
   "name": "codex-downgrade-watch",
-  "version": "1.3.0",
-  "description": "零额外消耗检测 Codex 有没有降智，几天后一键复测是否恢复。",
+  "version": "1.4.0",
+  "description": "纯代码零消耗被动检测 Codex 降智：平时完全隐身，一降智自动在回复末尾亮警报，恢复自动报喜。",
   "author": {
     "name": "SongZcode",
     "url": "https://github.com/SongZcode"
@@ -17,14 +17,13 @@
     "zero-cost",
     "observer"
   ],
-  "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "interface": {
     "logo": "./assets/logo.svg",
     "logoDark": "./assets/logo.svg",
     "displayName": "Codex 降智检测",
-    "shortDescription": "一眼看懂有没有降智、几天后是否恢复（0 额外消耗）",
-    "longDescription": "在本地 127.0.0.1 透明旁路监听正常对话，不发任何额外测试请求。用大白话告诉你现在有没有被偷偷切到小模型、已持续几天、几天后复测有没有恢复。",
+    "shortDescription": "纯代码自动报警：平时隐身，降智/恢复自动在回复底部提醒（0 消耗）",
+    "longDescription": "纯代码本地旁路监听，不带任何 AI 技能或模型工具定义，零提示词开销、零额外测试请求。正常时彻底隐身；一旦检测到账号被偷偷切到小模型，立即在 Codex 回复最底部自动亮起降智警报；几天后恢复正常时自动报喜。",
     "developerName": "SongZcode",
     "category": "Developer Tools",
     "capabilities": [
@@ -32,11 +31,6 @@
     ],
     "websiteURL": "https://github.com/SongZcode/codex-downgrade-watch",
     "brandColor": "#059669",
-    "defaultPrompt": [
-      "我降智了吗？",
-      "帮我复测一下有没有恢复",
-      "打开独立可视化窗口"
-    ],
     "screenshots": []
   }
 }

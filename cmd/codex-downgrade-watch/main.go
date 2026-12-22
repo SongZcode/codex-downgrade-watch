@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	appVersion        = "1.3.0"
+	appVersion        = "1.4.0"
 	defaultListenAddr = "127.0.0.1:18765"
 	officialUpstream  = "https://chatgpt.com/backend-api/codex"
 	openAIAPIUpstream = "https://api.openai.com/v1"
@@ -133,6 +133,8 @@ func main() {
 		err = runStatus(args)
 	case "retest":
 		err = runRetest(args)
+	case "simulate":
+		err = runSimulate(args)
 	case "clear":
 		err = runClear(args)
 	case "install":
@@ -166,6 +168,7 @@ func printUsage() {
   codex-downgrade-watch mcp       [--codex-home ~/.codex] [--no-auto-proxy]
   codex-downgrade-watch status    [--codex-home ~/.codex] [--verbose] [--json] [--limit 10]
   codex-downgrade-watch retest    [--codex-home ~/.codex]
+  codex-downgrade-watch simulate  <downgraded|still|recovered|off> [--codex-home ~/.codex]
   codex-downgrade-watch clear     [--codex-home ~/.codex]
   codex-downgrade-watch install   [--codex-home ~/.codex] [--upstream auto|official|openai-api|URL] [--listen 127.0.0.1:18765] [--no-route] [--daemon] [--autostart]
   codex-downgrade-watch uninstall [--codex-home ~/.codex]
@@ -609,6 +612,46 @@ func runRetest(args []string) error {
 	st.StartRetest()
 	fmt.Println("已进入复测模式：现在去 Codex 正常发一句话，就会自动告诉你有没有恢复。")
 	return nil
+}
+
+func runSimulate(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("usage: codex-downgrade-watch simulate <downgraded|still|recovered|off> [--codex-home ~/.codex]")
+	}
+	mode := strings.ToLower(strings.TrimSpace(args[0]))
+	fs := flag.NewFlagSet("simulate", flag.ExitOnError)
+	codexHome := fs.String("codex-home", defaultCodexHome(), "Codex home directory")
+	_ = fs.Parse(args[1:])
+
+	cfg := loadWatchConfig(*codexHome)
+	client := &http.Client{Timeout: 2 * time.Second}
+	if resp, err := client.Post("http://"+cfg.ListenAddr+observer.ControlPrefix+"simulate?mode="+url.QueryEscape(mode), "application/json", nil); err == nil {
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			printSimulateMsg(mode)
+			return nil
+		}
+	}
+	st, err := observer.NewStateStore(cfg.StatePath, cfg.ListenAddr, cfg.UpstreamURL)
+	if err != nil {
+		return err
+	}
+	st.SetSimulation(mode)
+	printSimulateMsg(mode)
+	return nil
+}
+
+func printSimulateMsg(mode string) {
+	switch mode {
+	case "downgrade", "downgraded":
+		fmt.Println("已武装一次【降智警报演练】：现在在 Codex 里发任意一句对话，回复末尾就会自动亮起降智警报（触发一次后自动解除，不污染真实记录）。")
+	case "still", "still_downgraded":
+		fmt.Println("已武装一次【3天未恢复演练】：现在在 Codex 里发任意一句对话，回复末尾就会自动显示仍未恢复提醒。")
+	case "recover", "recovered":
+		fmt.Println("已武装一次【恢复喜报演练】：现在在 Codex 里发任意一句对话，回复末尾就会自动显示恢复正常喜报。")
+	default:
+		fmt.Println("已关闭演练模式。")
+	}
 }
 
 func runClear(args []string) error {

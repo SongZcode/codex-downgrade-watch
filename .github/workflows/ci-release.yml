@@ -36,7 +36,7 @@ jobs:
           CGO_ENABLED=0 GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/codex-downgrade-watch-darwin-amd64 ./cmd/codex-downgrade-watch
           CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags "-s -w" -o dist/codex-downgrade-watch-linux-amd64 ./cmd/codex-downgrade-watch
           CGO_ENABLED=0 GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags "-s -w" -o dist/codex-downgrade-watch-linux-arm64 ./cmd/codex-downgrade-watch
-          zip -r dist/codex-downgrade-watch-plugin.zip .agents .codex-plugin .mcp.json assets skills README.md LICENSE
+          zip -r dist/codex-downgrade-watch-plugin.zip .agents .codex-plugin .mcp.json assets README.md LICENSE
           (cd dist && sha256sum codex-downgrade-watch-* > SHA256SUMS.txt)
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

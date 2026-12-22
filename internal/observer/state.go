@@ -18,9 +18,10 @@ const (
 	HeaderPrimaryUsedPercent         = "x-codex-primary-used-percent"
 	HeaderSecondaryUsedPercent       = "x-codex-secondary-used-percent"
 
-	MaxRecordedTurns = 100
-	MissChainTTL     = 24 * time.Hour
-	StaleAfter       = 24 * time.Hour
+	MaxRecordedTurns     = 100
+	MissChainTTL         = 24 * time.Hour
+	StaleAfter           = 24 * time.Hour
+	DowngradeAlertRepeat = 24 * time.Hour
 )
 
 // Verdict represents the downgrade assessment for a turn or overall state.
@@ -36,30 +37,42 @@ const (
 	VerdictNoData              Verdict = "no_data"
 )
 
+// AlertKind classifies an inline alert injected into a Codex reply.
+type AlertKind string
+
+const (
+	AlertNone       AlertKind = ""
+	AlertDowngraded AlertKind = "downgraded"
+	AlertStillDown  AlertKind = "still_downgraded"
+	AlertRecovered  AlertKind = "recovered"
+	AlertSimulated  AlertKind = "simulated"
+)
+
 // TurnRecord captures one passively observed Codex turn (zero extra upstream calls).
 type TurnRecord struct {
-	Timestamp              string  `json:"timestamp"`
-	Transport              string  `json:"transport"` // "http_sse", "http_json", "websocket"
-	Upstream               string  `json:"upstream"`
-	Path                   string  `json:"path"`
-	RequestedModel         string  `json:"requested_model"`
-	ResponseModel          string  `json:"response_model,omitempty"`
-	FrontierModel          bool    `json:"frontier_model"`
-	MetadataObserved       bool    `json:"metadata_observed"`
-	CodexHeadersObserved   bool    `json:"codex_headers_observed"`
-	SafetyBufferingEnabled bool    `json:"safety_buffering_enabled"`
-	FasterModel            string  `json:"faster_model,omitempty"`
-	PlanType               string  `json:"plan_type,omitempty"`
-	Quota5hPercent         string  `json:"quota_5h_percent,omitempty"`
-	Quota7dPercent         string  `json:"quota_7d_percent,omitempty"`
-	OutputTokens           int     `json:"output_tokens,omitempty"`
-	ReasoningTokens        int     `json:"reasoning_tokens,omitempty"`
-	HTTPStatus             int     `json:"http_status,omitempty"`
-	Verdict                Verdict `json:"verdict"`
-	Note                   string  `json:"note,omitempty"`
+	Timestamp              string    `json:"timestamp"`
+	Transport              string    `json:"transport"` // "http_sse", "http_json", "websocket"
+	Upstream               string    `json:"upstream"`
+	Path                   string    `json:"path"`
+	RequestedModel         string    `json:"requested_model"`
+	ResponseModel          string    `json:"response_model,omitempty"`
+	FrontierModel          bool      `json:"frontier_model"`
+	MetadataObserved       bool      `json:"metadata_observed"`
+	CodexHeadersObserved   bool      `json:"codex_headers_observed"`
+	SafetyBufferingEnabled bool      `json:"safety_buffering_enabled"`
+	FasterModel            string    `json:"faster_model,omitempty"`
+	PlanType               string    `json:"plan_type,omitempty"`
+	Quota5hPercent         string    `json:"quota_5h_percent,omitempty"`
+	Quota7dPercent         string    `json:"quota_7d_percent,omitempty"`
+	OutputTokens           int       `json:"output_tokens,omitempty"`
+	ReasoningTokens        int       `json:"reasoning_tokens,omitempty"`
+	HTTPStatus             int       `json:"http_status,omitempty"`
+	Verdict                Verdict   `json:"verdict"`
+	AlertKind              AlertKind `json:"alert_kind,omitempty"`
+	Note                   string    `json:"note,omitempty"`
 }
 
-// StateSnapshot is persisted to disk so CLI, MCP, and browser status all share it.
+// StateSnapshot is persisted to disk so CLI and local status share it.
 type StateSnapshot struct {
 	Version                 int             `json:"version"`
 	UpdatedAt               string          `json:"updated_at"`
@@ -77,16 +90,19 @@ type StateSnapshot struct {
 	LastMissingAt           string          `json:"last_missing_at,omitempty"`
 	LastCheckedAt           string          `json:"last_checked_at,omitempty"`
 	LastModel               string          `json:"last_model,omitempty"`
-	// Recovery tracking across days:
-	DowngradeSince     string `json:"downgrade_since,omitempty"`
-	RecoveredAt        string `json:"recovered_at,omitempty"`
-	LastDowngradeSince string `json:"last_downgrade_since,omitempty"`
-	Retesting          bool   `json:"retesting,omitempty"`
-	RetestRequestedAt  string `json:"retest_requested_at,omitempty"`
-	MixedPoolWarning   string `json:"mixed_pool_warning,omitempty"`
-	Stale              bool   `json:"stale,omitempty"`
-	VerifiedUpstreams  map[string]bool `json:"verified_upstreams,omitempty"`
-	RecentTurns        []TurnRecord    `json:"recent_turns"`
+	DowngradeSince          string          `json:"downgrade_since,omitempty"`
+	RecoveredAt             string          `json:"recovered_at,omitempty"`
+	LastDowngradeSince      string          `json:"last_downgrade_since,omitempty"`
+	LastAlertedAt           string          `json:"last_alerted_at,omitempty"`
+	LastAlertKind           AlertKind       `json:"last_alert_kind,omitempty"`
+	Retesting               bool            `json:"retesting,omitempty"`
+	RetestRequestedAt       string          `json:"retest_requested_at,omitempty"`
+	PendingSimulation       string          `json:"pending_simulation,omitempty"` // "", "downgraded", "still", "recovered"
+	InlineAlertsDisabled    bool            `json:"inline_alerts_disabled,omitempty"`
+	MixedPoolWarning        string          `json:"mixed_pool_warning,omitempty"`
+	Stale                   bool            `json:"stale,omitempty"`
+	VerifiedUpstreams       map[string]bool `json:"verified_upstreams,omitempty"`
+	RecentTurns             []TurnRecord    `json:"recent_turns"`
 }
 
 // IsOfficialChatGPTHost reports whether host is an official ChatGPT Codex backend.
@@ -157,7 +173,7 @@ func IsFrontierSafetyBufferedModel(model string) bool {
 	return false
 }
 
-// FormatHumanDuration renders a duration in plain Chinese (e.g. "3 天 2 小时", "4 小时", "18 分钟", "刚刚").
+// FormatHumanDuration renders a duration in plain Chinese (e.g. "3 天 2 小时", "4 小时", "18 分钟", "不到 1 分钟").
 func FormatHumanDuration(d time.Duration) string {
 	if d < 0 {
 		d = 0
@@ -182,6 +198,15 @@ func FormatHumanDuration(d time.Duration) string {
 	}
 }
 
+func formatLocalShortTime(t time.Time) string {
+	lt := t.In(time.Local)
+	now := time.Now().In(time.Local)
+	if lt.Year() == now.Year() && lt.YearDay() == now.YearDay() {
+		return "今天 " + lt.Format("15:04")
+	}
+	return lt.Format("01-02 15:04")
+}
+
 // StateStore manages thread-safe passive turn history persisted as atomic JSON.
 type StateStore struct {
 	mu       sync.Mutex
@@ -195,18 +220,18 @@ func NewStateStore(path, listenAddr, upstreamURL string) (*StateStore, error) {
 		path:  path,
 		nowFn: time.Now,
 		snapshot: StateSnapshot{
-			Version:           3,
+			Version:           4,
 			ListenAddr:        listenAddr,
 			UpstreamURL:       upstreamURL,
 			OverallVerdict:    VerdictNoData,
-			OverallSummary:    "还没有检测记录。正常跟 Codex 聊一句，这里就会自动告诉你有没有降智。",
+			OverallSummary:    "还没有检测记录。正常跟 Codex 聊一句话，平时隐身不打扰，降智会自动报警。",
 			VerifiedUpstreams: map[string]bool{},
 			RecentTurns:       []TurnRecord{},
 		},
 	}
 	if existing, err := LoadSnapshot(path); err == nil && existing != nil {
 		s.snapshot = *existing
-		s.snapshot.Version = 3
+		s.snapshot.Version = 4
 		if s.snapshot.VerifiedUpstreams == nil {
 			s.snapshot.VerifiedUpstreams = map[string]bool{}
 		}
@@ -245,6 +270,161 @@ func LoadSnapshot(path string) (*StateSnapshot, error) {
 		snap.VerifiedUpstreams = map[string]bool{}
 	}
 	return &snap, nil
+}
+
+// SetSimulation arms a one-shot simulated inline alert for end-to-end visual testing
+// inside Codex ("downgraded", "still", "recovered", or "" / "off" to disarm).
+func (s *StateStore) SetSimulation(mode string) StateSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := strings.ToLower(strings.TrimSpace(mode))
+	switch m {
+	case "downgrade", "downgraded":
+		s.snapshot.PendingSimulation = "downgraded"
+	case "still", "still_downgraded":
+		s.snapshot.PendingSimulation = "still"
+	case "recover", "recovered":
+		s.snapshot.PendingSimulation = "recovered"
+	default:
+		s.snapshot.PendingSimulation = ""
+	}
+	s.snapshot.UpdatedAt = s.now().Format(time.RFC3339)
+	_ = s.persistLocked()
+	return s.cloneLocked()
+}
+
+// PeekAlertForTurn decides BEFORE the final response text finishes whether this
+// turn should append an inline alert banner inside Codex (0 extra tokens).
+func (s *StateStore) PeekAlertForTurn(model, upstreamHost string, metadataObserved, codexHeadersObserved, safetyBufferingEnabled bool) (AlertKind, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.snapshot.InlineAlertsDisabled {
+		return AlertNone, ""
+	}
+	now := s.now()
+
+	// 1. One-shot E2E simulation mode (for testing alert rendering inside Codex).
+	if sim := s.snapshot.PendingSimulation; sim != "" {
+		// Only inject on frontier models (or unknown model before response.created) so
+		// background auto-review / luna helper calls don't steal the simulation!
+		if model != "" && !IsFrontierSafetyBufferedModel(model) {
+			return AlertNone, ""
+		}
+		switch sim {
+		case "downgraded":
+			return AlertSimulated, fmt.Sprintf(
+				"\n\n---\n> 🚨 **【降智警报·演练】当前账号已被偷偷切到小模型**（发现于 %s）。刚才这条回答未命中真实旗舰大模型，建议先换号或停用；过几天随便聊一句会自动检测是否恢复。",
+				formatLocalShortTime(now),
+			)
+		case "still":
+			return AlertSimulated, "\n\n---\n> 🔴 **【仍未恢复·演练】当前账号已持续降智 3 天 2 小时**。刚才复测仍落在小模型上，建议继续等几天再试。"
+		case "recovered":
+			return AlertSimulated, "\n\n---\n> 🎉 **【已恢复正常·演练】当前账号已恢复为真实旗舰大模型！**（此前降智共持续 3 天 2 小时，现在可以放心使用了。）"
+		}
+	}
+
+	// 2. Real zero-token pure-code detection.
+	if !IsFrontierSafetyBufferedModel(model) {
+		return AlertNone, ""
+	}
+	upHost := normalizeHost(upstreamHost)
+	if IsOpenAIAPIKeyHost(upHost) && !safetyBufferingEnabled {
+		return AlertNone, ""
+	}
+
+	// Case A: Account just RECOVERED from a previously confirmed downgrade!
+	if safetyBufferingEnabled {
+		if s.snapshot.DowngradeSince != "" {
+			durText := ""
+			if ts, err := time.Parse(time.RFC3339, s.snapshot.DowngradeSince); err == nil {
+				durText = fmt.Sprintf("（此前降智共持续 %s）", FormatHumanDuration(now.Sub(ts)))
+			}
+			return AlertRecovered, fmt.Sprintf(
+				"\n\n---\n> 🎉 **【已恢复正常】当前账号已恢复为真实旗舰大模型！**%s现在可以放心正常使用了。",
+				durText,
+			)
+		}
+		// Normal healthy turn -> 100% silent, zero modification!
+		return AlertNone, ""
+	}
+
+	// Case B: Missing safety-buffering header on a frontier model.
+	relayVerified := s.snapshot.VerifiedUpstreams[upHost] || codexHeadersObserved || IsOfficialChatGPTHost(upHost)
+	if !metadataObserved || !relayVerified {
+		// Unverified relay: never false-alarm inside Codex chat.
+		return AlertNone, ""
+	}
+
+	// Compute projected consecutive misses (respecting 24h TTL).
+	projectedMisses := s.snapshot.ConsecutiveMisses
+	if projectedMisses > 0 && s.snapshot.LastMissingAt != "" {
+		if lastT, err := time.Parse(time.RFC3339, s.snapshot.LastMissingAt); err == nil && now.Sub(lastT) > MissChainTTL {
+			projectedMisses = 0
+		}
+	}
+	projectedMisses++
+
+	// Case B1: Already known downgraded AND initial alarm was already displayed before ->
+	// remind at most once per 24h (or when in explicit Retesting mode).
+	if s.snapshot.DowngradeSince != "" && s.snapshot.LastAlertedAt != "" {
+		shouldRemind := s.snapshot.Retesting
+		if !shouldRemind {
+			if lastAlert, err := time.Parse(time.RFC3339, s.snapshot.LastAlertedAt); err == nil && now.Sub(lastAlert) >= DowngradeAlertRepeat {
+				shouldRemind = true
+			}
+		}
+		if !shouldRemind {
+			return AlertNone, ""
+		}
+		dur := ""
+		sinceLabel := ""
+		if ts, err := time.Parse(time.RFC3339, s.snapshot.DowngradeSince); err == nil {
+			dur = FormatHumanDuration(now.Sub(ts))
+			sinceLabel = formatLocalShortTime(ts)
+		}
+		return AlertStillDown, fmt.Sprintf(
+			"\n\n---\n> 🔴 **【仍未恢复】当前账号已持续降智 %s**（自 %s 起）。刚才复测仍落在小模型上，建议继续观察。",
+			firstNonEmpty(dur, "一段时间"),
+			firstNonEmpty(sinceLabel, s.snapshot.DowngradeSince),
+		)
+	}
+
+	// Case B2: Newly confirmed downgrade (reaches 2 consecutive misses, or deferred from a tool-call turn)!
+	if projectedMisses >= 2 || s.snapshot.DowngradeSince != "" {
+		sinceTime := now
+		if s.snapshot.DowngradeSince != "" {
+			if ts, err := time.Parse(time.RFC3339, s.snapshot.DowngradeSince); err == nil {
+				sinceTime = ts
+			}
+		}
+		return AlertDowngraded, fmt.Sprintf(
+			"\n\n---\n> 🚨 **【降智警报】当前账号已被偷偷切到小模型**（发现于 %s）。刚才这条回答未命中真实旗舰大模型，建议先换号或停用；过几天随便发一句会自动检测是否恢复。",
+			formatLocalShortTime(sinceTime),
+		)
+	}
+
+	// Single 1st miss (suspect) -> wait for 2nd miss before alerting (zero false alarms).
+	return AlertNone, ""
+}
+
+// MarkAlertDisplayed records that an inline alert was visibly appended to an
+// assistant text reply (disarming one-shot simulation and updating anti-spam clock).
+func (s *StateStore) MarkAlertDisplayed(kind AlertKind) {
+	if kind == AlertNone {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if kind == AlertSimulated {
+		s.snapshot.PendingSimulation = ""
+		s.snapshot.UpdatedAt = s.now().Format(time.RFC3339)
+		_ = s.persistLocked()
+		return
+	}
+	s.snapshot.LastAlertedAt = s.now().Format(time.RFC3339)
+	s.snapshot.LastAlertKind = kind
+	_ = s.persistLocked()
 }
 
 func (s *StateStore) Record(rec TurnRecord) StateSnapshot {
@@ -307,30 +487,33 @@ func (s *StateStore) Record(rec TurnRecord) StateSnapshot {
 	}
 	s.snapshot.UpdatedAt = rec.Timestamp
 
-	// Update persistent downgrade/recovery lifecycle ONLY on evaluated frontier turns.
 	if rec.FrontierModel && (rec.Verdict == VerdictNormal || rec.Verdict == VerdictDowngraded) {
 		s.snapshot.Retesting = false
 		s.snapshot.RetestRequestedAt = ""
+	}
+	if rec.AlertKind == AlertSimulated {
+		s.snapshot.PendingSimulation = ""
+	} else if rec.AlertKind != AlertNone {
+		s.snapshot.LastAlertedAt = rec.Timestamp
+		s.snapshot.LastAlertKind = rec.AlertKind
 	}
 
 	prevDowngradeSince := s.snapshot.DowngradeSince
 	s.recomputeLocked()
 
-	// Lifecycle transition:
-	// 1) Confirmed downgraded -> record earliest DowngradeSince if not already set.
 	if s.snapshot.OverallVerdict == VerdictDowngraded {
 		if s.snapshot.DowngradeSince == "" {
 			s.snapshot.DowngradeSince = firstNonEmpty(s.snapshot.LastMissingAt, rec.Timestamp)
 		}
 		s.snapshot.RecoveredAt = ""
 	} else if s.snapshot.OverallVerdict == VerdictNormal && prevDowngradeSince != "" {
-		// 2) Previously confirmed downgraded, now observed Normal -> RECOVERED!
 		s.snapshot.LastDowngradeSince = prevDowngradeSince
 		s.snapshot.RecoveredAt = firstNonEmpty(s.snapshot.LastNormalAt, rec.Timestamp)
 		s.snapshot.DowngradeSince = ""
+		s.snapshot.LastAlertedAt = ""
+		s.snapshot.LastAlertKind = AlertNone
 		s.buildHumanSummaryLocked()
 	} else if s.snapshot.OverallVerdict == VerdictSuspect && prevDowngradeSince != "" {
-		// Re-testing after a known downgrade: first miss already tells us it hasn't recovered yet.
 		s.snapshot.DowngradeSince = prevDowngradeSince
 		s.buildHumanSummaryLocked()
 	}
@@ -340,7 +523,7 @@ func (s *StateStore) Record(rec TurnRecord) StateSnapshot {
 }
 
 // StartRetest prepares a fresh recovery check while preserving DowngradeSince
-// (and VerifiedUpstreams) so the user can check days later whether they recovered.
+// and VerifiedUpstreams so the user can check days later whether they recovered.
 func (s *StateStore) StartRetest() StateSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -363,8 +546,11 @@ func (s *StateStore) Clear() StateSnapshot {
 	s.snapshot.DowngradeSince = ""
 	s.snapshot.RecoveredAt = ""
 	s.snapshot.LastDowngradeSince = ""
+	s.snapshot.LastAlertedAt = ""
+	s.snapshot.LastAlertKind = AlertNone
 	s.snapshot.Retesting = false
 	s.snapshot.RetestRequestedAt = ""
+	s.snapshot.PendingSimulation = ""
 	s.snapshot.UpdatedAt = s.now().Format(time.RFC3339)
 	s.recomputeLocked()
 	_ = s.persistLocked()
@@ -432,7 +618,6 @@ func (s *StateStore) recomputeLocked() {
 	snap.MixedPoolWarning = ""
 	snap.Stale = false
 
-	// First pass: capture any upstream confirmed to emit safety-buffering headers.
 	for _, t := range snap.RecentTurns {
 		if t.SafetyBufferingEnabled {
 			if h := normalizeHost(t.Upstream); h != "" {
@@ -493,7 +678,6 @@ func (s *StateStore) recomputeLocked() {
 		}
 	}
 
-	// Check for mixed-pool behavior in the latest 10 evaluated frontier turns.
 	if len(recentEvaluated) >= 2 {
 		window := recentEvaluated
 		if len(window) > 10 {
@@ -546,11 +730,11 @@ func (s *StateStore) buildHumanSummaryLocked() {
 			if ts, err := time.Parse(time.RFC3339, snap.DowngradeSince); err == nil {
 				dur = "（已降智 " + FormatHumanDuration(now.Sub(ts)) + "）"
 			}
-			snap.OverallSummary = "正在等待复测" + dur + "：去 Codex 随便发一句话，这里会自动告诉你有没有恢复。"
+			snap.OverallSummary = "正在等待复测" + dur + "：去 Codex 随便发一句话，回复末尾会自动提示有没有恢复。"
 		} else if snap.Retesting {
-			snap.OverallSummary = "正在等待重新检测：去 Codex 随便发一句话，这里会自动刷新结果。"
+			snap.OverallSummary = "正在等待重新检测：去 Codex 随便发一句话即可。"
 		} else {
-			snap.OverallSummary = "还没有检测记录。正常跟 Codex 聊一句话，这里就会自动告诉你有没有降智。"
+			snap.OverallSummary = "还没有检测记录。平时正常用 Codex 就行，正常时完全隐身，一降智会自动在回复底部报警。"
 		}
 	case VerdictNormal:
 		if snap.RecoveredAt != "" && snap.LastDowngradeSince != "" {
@@ -581,7 +765,7 @@ func (s *StateStore) buildHumanSummaryLocked() {
 				dur = "已持续 " + FormatHumanDuration(now.Sub(ts)) + "。"
 			}
 		}
-		snap.OverallSummary = "确认已被降智（被偷偷切到小模型了）。" + dur + "建议先停用此号，过几天点下方“复测是否恢复”再试一句。"
+		snap.OverallSummary = "确认已被降智（被偷偷切到小模型了）。" + dur + "建议先停用此号，过几天随便发一句会自动提示有没有恢复。"
 	}
 }
 
