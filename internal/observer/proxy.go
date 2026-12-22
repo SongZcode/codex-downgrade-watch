@@ -6,7 +6,6 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
-	"html"
 	"io"
 	"net"
 	"net/http"
@@ -242,6 +241,17 @@ func (p *Proxy) handleControl(w http.ResponseWriter, r *http.Request) {
 			"frontier_turns":  snap.FrontierTurns,
 			"updated_at":      snap.UpdatedAt,
 		})
+	case "retest":
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST required", http.StatusMethodNotAllowed)
+			return
+		}
+		if !isAllowedLocalOrigin(r.Header.Get("Origin")) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		snap := p.store.StartRetest()
+		writeJSON(w, http.StatusOK, snap)
 	case "clear":
 		if r.Method != http.MethodPost {
 			http.Error(w, "POST required", http.StatusMethodNotAllowed)
@@ -755,84 +765,4 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
-}
-
-func renderStatusHTML(snap StateSnapshot) string {
-	badgeColor := "#6b7280"
-	badgeText := "暂无数据"
-	switch snap.OverallVerdict {
-	case VerdictNormal:
-		badgeColor = "#059669"
-		badgeText = "正常（真实旗舰大模型）"
-	case VerdictSuspect:
-		badgeColor = "#d97706"
-		badgeText = fmt.Sprintf("疑似降智（%d/2）", snap.ConsecutiveMisses)
-	case VerdictDowngraded:
-		badgeColor = "#dc2626"
-		badgeText = fmt.Sprintf("已确认降智（连续缺失 %d 次）", snap.ConsecutiveMisses)
-	case VerdictUnverifiedRelay:
-		badgeColor = "#7c3aed"
-		badgeText = "中转未透传 Codex 响应头（无法判定）"
-	case VerdictUnsupportedEndpoint:
-		badgeColor = "#2563eb"
-		badgeText = "API Key 接口（不适用该信号）"
-	}
-
-	var alerts strings.Builder
-	if snap.MixedPoolWarning != "" {
-		alerts.WriteString(fmt.Sprintf(`<div class="alert warn">%s</div>`, html.EscapeString(snap.MixedPoolWarning)))
-	}
-	if snap.Stale {
-		alerts.WriteString(`<div class="alert info">最近一条前沿模型观测记录距今已超过 24 小时，建议发一轮新对话以刷新实时判定。</div>`)
-	}
-
-	var rows strings.Builder
-	for i := len(snap.RecentTurns) - 1; i >= 0; i-- {
-		t := snap.RecentTurns[i]
-		sb := "缺失 (-)"
-		if !t.MetadataObserved {
-			sb = "无元数据"
-		} else if t.SafetyBufferingEnabled {
-			sb = "true"
-		} else if t.Verdict == VerdictUnverifiedRelay {
-			sb = "未透传 (?)"
-		}
-		rows.WriteString(fmt.Sprintf(
-			"<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%d / %d</td><td><strong>%s</strong></td></tr>",
-			html.EscapeString(t.Timestamp),
-			html.EscapeString(t.Transport),
-			html.EscapeString(firstNonEmpty(t.RequestedModel, t.ResponseModel)),
-			html.EscapeString(sb),
-			html.EscapeString(t.FasterModel),
-			t.OutputTokens, t.ReasoningTokens,
-			html.EscapeString(string(t.Verdict)),
-		))
-	}
-	return fmt.Sprintf(`<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8"><title>Codex 零消耗降智检测</title>
-<style>body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;max-width:1020px;margin:28px auto;padding:0 16px;color:#111827;background:#f9fafb}
-.card{background:#fff;border:1px solid #e5e7eb;border-radius:12px;padding:18px 20px;margin-bottom:16px}
-.row{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-.badge{display:inline-block;padding:4px 10px;border-radius:999px;color:#fff;font-weight:600;font-size:13px;background:%s}
-.btn{padding:6px 12px;border-radius:8px;border:1px solid #d1d5db;background:#fff;color:#374151;cursor:pointer;font-size:12px}
-.btn:hover{background:#f3f4f6}
-.alert{margin-top:10px;padding:10px 12px;border-radius:8px;font-size:13px}
-.alert.warn{background:#fef3c7;border:1px solid #fcd34d;color:#92400e}
-.alert.info{background:#eff6ff;border:1px solid #bfdbfe;color:#1e40af}
-table{width:100%%;border-collapse:collapse;font-size:13px}th,td{text-align:left;padding:8px;border-bottom:1px solid #e5e7eb}th{color:#6b7280}</style>
-</head><body>
-<div class="card">
-<div class="row"><h2 style="margin:0">Codex 零消耗降智被动检测</h2>
-<div><button class="btn" onclick="location.reload()">刷新</button>
-<button class="btn" onclick="fetch('%sclear',{method:'POST'}).then(()=>location.reload())">清空记录</button></div></div>
-<div style="margin-top:10px"><span class="badge">%s</span></div>
-<p style="margin:10px 0 4px">%s</p>%s
-<small style="color:#6b7280">上游：%s · 前沿回合：%d（正常 %d / 缺失 %d / 未透传 %d）· 更新：%s</small></div>
-<div class="card"><h3 style="margin:0 0 10px">最近观测回合（0 额外 Token 消耗）</h3>
-<table><thead><tr><th>时间</th><th>协议</th><th>模型</th><th>safety-buffering</th><th>faster-model</th><th>out / rsn</th><th>判定</th></tr></thead>
-<tbody>%s</tbody></table></div></body></html>`,
-		badgeColor, ControlPrefix, html.EscapeString(badgeText), html.EscapeString(snap.OverallSummary), alerts.String(),
-		html.EscapeString(snap.UpstreamURL), snap.FrontierTurns, snap.FrontierNormalTurns, snap.FrontierMissingTurns, snap.FrontierUnverifiedTurns,
-		html.EscapeString(snap.UpdatedAt), rows.String(),
-	)
 }

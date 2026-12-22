@@ -1,23 +1,17 @@
 ---
 name: check-downgrade
-description: 当用户询问当前 Codex 是否被降智、是否被静默路由到小模型、或想查看最近对话的 x-codex-safety-buffering-enabled 响应头记录时启用。零额外探测请求。
+description: 当用户问“我降智了吗”“有没有被切到小模型”“我的号恢复了吗”“帮我复测一下”时启用。直接给大白话结论，零额外探测消耗。
 ---
 
-# Codex 零消耗降智检测（check-downgrade）
+# Codex 降智检测（check-downgrade）
 
-本技能通过 `codex_downgrade_watch` MCP 工具读取本地透明旁路监听器被动采集的真实对话响应头与 WebSocket `codex.response.metadata` 元数据，**不发起任何额外上游探测请求**。
+通过 MCP 工具 `codex_downgrade_watch` 直接读取本地检测结果，不发起任何额外上游探测请求。
 
-## 执行步骤
+## 回复原则（务必极简、说人话！）
 
-1. 直接调用 MCP 工具 `check_codex_downgrade_status`（如需明细可再调用 `get_codex_recent_turns`）。
-2. 根据返回结果用简洁中文向用户汇报：
-   - **总体结论**：
-     - `normal`：正常（真实旗舰大模型）
-     - `suspect`：疑似降智（连续缺失 1/2 次，建议再观察 1 轮）
-     - `downgraded`：已确认降智（前沿模型在 24h 内连续缺失 ≥ 2 次 `x-codex-safety-buffering-enabled: true`）
-     - `unverified_relay`：中转站未透传 `x-codex-*` 响应头或 WS `codex.response.metadata` 帧，**不能直接判定为降智**，提醒用户确认中转站是否放行该响应头
-     - `unsupported_endpoint`：当前上游为 `api.openai.com`（按量付费 API Key 接口），不走 ChatGPT OAuth 安全缓冲机制，不适用该信号
-     - `no_data`：暂无经旁路代理的前沿模型记录，先正常发一轮对话即可自动观测
-   - **附加告警**：若返回了非空的 `mixed_pool_warning`（多号轮询池混有降智号）或 `stale: true`（最近观测已超过 24 小时），必须明确提示用户。
-   - **关键依据**：展示最近几轮的请求模型、响应声明模型、协议（HTTP SSE / WebSocket）、是否返回 `x-codex-safety-buffering-enabled: true`、`faster-model`、推理 Token 数与时间。
-3. **不要**自行向模型发起额外探测对话或消耗额外 Token。
+1. 调用 `check_codex_downgrade_status`（若用户明确要求复测是否恢复，先调用 `start_codex_recovery_retest` 并提示用户正常发一句话）。
+2. **只用 2~3 句大白话直接回答两件事**：
+   - **现在降智了没有**：正常 / 疑似降智（再聊 1 句确认）/ 已确认降智 / 当前中转站不支持检测 / 还没有检测记录。
+   - **持续与恢复情况**：如果曾经降智，直接告诉用户已经持续了多久、现在有没有恢复（有 `recovered_at` 就报喜）；如果 `mixed_pool_warning` 非空，顺手提醒一句中转号池里可能混有降智号。
+3. **除非用户主动追问技术原理或明细**，否则**不要**输出 `x-codex-safety-buffering-enabled`、`faster-model`、`reasoning_tokens`、`codex-auto-review`、`websocket` 等晦涩参数。
+4. **不要**自行向模型发起额外探测请求。

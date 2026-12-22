@@ -1,6 +1,6 @@
 {
   "name": "codex-downgrade-watch",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Zero-extra-probe passive observer plugin for Codex: detects silent account-level routing to smaller models via x-codex-safety-buffering-enabled on HTTP SSE and WebSocket responses.",
   "author": {
     "name": "SongZcode",

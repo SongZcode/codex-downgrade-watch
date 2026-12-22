@@ -511,6 +511,56 @@ func TestStateStore_TTL_MixedPool_Stale_AndAPIKeyEndpoint(t *testing.T) {
 	}
 }
 
+func TestStateStore_MultiDayDowngradeAndRecoveryTracking(t *testing.T) {
+	day1 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	now := day1
+	store, _ := NewStateStore(filepath.Join(t.TempDir(), "recovery.json"), "127.0.0.1:18765", "https://chatgpt.com/backend-api/codex")
+	store.nowFn = func() time.Time { return now }
+
+	// Day 1: 2 misses -> confirmed downgraded, records DowngradeSince
+	for i := 0; i < 2; i++ {
+		now = day1.Add(time.Duration(i) * time.Minute)
+		store.Record(TurnRecord{
+			Timestamp:            now.Format(time.RFC3339),
+			Transport:            "websocket",
+			Upstream:             "chatgpt.com",
+			RequestedModel:       "gpt-6.3-astra",
+			MetadataObserved:     true,
+			CodexHeadersObserved: true,
+		})
+	}
+	s1 := store.Snapshot()
+	if s1.OverallVerdict != VerdictDowngraded || s1.DowngradeSince == "" {
+		t.Fatalf("expected downgraded with DowngradeSince, got %+v", s1)
+	}
+	since := s1.DowngradeSince
+
+	// Day 4 (3 days 2 hours later): user clicks "复测是否恢复"
+	now = day1.Add(74 * time.Hour)
+	sRetest := store.StartRetest()
+	if !sRetest.Retesting || sRetest.DowngradeSince != since {
+		t.Fatalf("StartRetest must keep DowngradeSince=%q, got %+v", since, sRetest)
+	}
+
+	// User sends 1 normal turn -> automatically marks RECOVERED with duration!
+	now = now.Add(time.Minute)
+	sRec := store.Record(TurnRecord{
+		Timestamp:              now.Format(time.RFC3339),
+		Transport:              "websocket",
+		Upstream:               "chatgpt.com",
+		RequestedModel:         "gpt-6.3-astra",
+		MetadataObserved:       true,
+		CodexHeadersObserved:   true,
+		SafetyBufferingEnabled: true,
+	})
+	if sRec.OverallVerdict != VerdictNormal || sRec.RecoveredAt == "" || sRec.LastDowngradeSince != since || sRec.DowngradeSince != "" || sRec.Retesting {
+		t.Fatalf("expected clean recovery transition, got %+v", sRec)
+	}
+	if !strings.Contains(sRec.OverallSummary, "已恢复正常") || !strings.Contains(sRec.OverallSummary, "3 天") {
+		t.Fatalf("expected human recovery summary with duration, got %q", sRec.OverallSummary)
+	}
+}
+
 func TestMatchesBypassList_Wildcards(t *testing.T) {
 	override := "localhost;127.*;10.*;172.16.*;192.168.*;*.corp.local;<local>"
 	cases := []struct {

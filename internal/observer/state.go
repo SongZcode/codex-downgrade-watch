@@ -75,11 +75,18 @@ type StateSnapshot struct {
 	FrontierUnverifiedTurns int             `json:"frontier_unverified_turns"`
 	LastNormalAt            string          `json:"last_normal_at,omitempty"`
 	LastMissingAt           string          `json:"last_missing_at,omitempty"`
+	LastCheckedAt           string          `json:"last_checked_at,omitempty"`
 	LastModel               string          `json:"last_model,omitempty"`
-	MixedPoolWarning        string          `json:"mixed_pool_warning,omitempty"`
-	Stale                   bool            `json:"stale,omitempty"`
-	VerifiedUpstreams       map[string]bool `json:"verified_upstreams,omitempty"`
-	RecentTurns             []TurnRecord    `json:"recent_turns"`
+	// Recovery tracking across days:
+	DowngradeSince     string `json:"downgrade_since,omitempty"`
+	RecoveredAt        string `json:"recovered_at,omitempty"`
+	LastDowngradeSince string `json:"last_downgrade_since,omitempty"`
+	Retesting          bool   `json:"retesting,omitempty"`
+	RetestRequestedAt  string `json:"retest_requested_at,omitempty"`
+	MixedPoolWarning   string `json:"mixed_pool_warning,omitempty"`
+	Stale              bool   `json:"stale,omitempty"`
+	VerifiedUpstreams  map[string]bool `json:"verified_upstreams,omitempty"`
+	RecentTurns        []TurnRecord    `json:"recent_turns"`
 }
 
 // IsOfficialChatGPTHost reports whether host is an official ChatGPT Codex backend.
@@ -150,6 +157,31 @@ func IsFrontierSafetyBufferedModel(model string) bool {
 	return false
 }
 
+// FormatHumanDuration renders a duration in plain Chinese (e.g. "3 天 2 小时", "4 小时", "18 分钟", "刚刚").
+func FormatHumanDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	if d < time.Minute {
+		return "不到 1 分钟"
+	}
+	days := int(d / (24 * time.Hour))
+	hours := int((d % (24 * time.Hour)) / time.Hour)
+	mins := int((d % time.Hour) / time.Minute)
+	switch {
+	case days > 0 && hours > 0:
+		return fmt.Sprintf("%d 天 %d 小时", days, hours)
+	case days > 0:
+		return fmt.Sprintf("%d 天", days)
+	case hours > 0 && mins > 0:
+		return fmt.Sprintf("%d 小时 %d 分钟", hours, mins)
+	case hours > 0:
+		return fmt.Sprintf("%d 小时", hours)
+	default:
+		return fmt.Sprintf("%d 分钟", mins)
+	}
+}
+
 // StateStore manages thread-safe passive turn history persisted as atomic JSON.
 type StateStore struct {
 	mu       sync.Mutex
@@ -163,18 +195,18 @@ func NewStateStore(path, listenAddr, upstreamURL string) (*StateStore, error) {
 		path:  path,
 		nowFn: time.Now,
 		snapshot: StateSnapshot{
-			Version:           2,
+			Version:           3,
 			ListenAddr:        listenAddr,
 			UpstreamURL:       upstreamURL,
 			OverallVerdict:    VerdictNoData,
-			OverallSummary:    "尚未观测到经旁路代理的前沿模型对话，正常发一轮 Codex 对话即可零消耗自动检测。",
+			OverallSummary:    "还没有检测记录。正常跟 Codex 聊一句，这里就会自动告诉你有没有降智。",
 			VerifiedUpstreams: map[string]bool{},
 			RecentTurns:       []TurnRecord{},
 		},
 	}
 	if existing, err := LoadSnapshot(path); err == nil && existing != nil {
 		s.snapshot = *existing
-		s.snapshot.Version = 2
+		s.snapshot.Version = 3
 		if s.snapshot.VerifiedUpstreams == nil {
 			s.snapshot.VerifiedUpstreams = map[string]bool{}
 		}
@@ -245,31 +277,27 @@ func (s *StateStore) Record(rec TurnRecord) StateSnapshot {
 	case !rec.FrontierModel:
 		rec.Verdict = VerdictSkipped
 		if rec.Note == "" {
-			rec.Note = "非前沿安全缓冲模型（如 luna/mini/fast/生图），跳过降智判定"
+			rec.Note = "系统辅助/小模型调用，不参与降智判断"
 		}
 	case IsOpenAIAPIKeyHost(upHost) && !rec.SafetyBufferingEnabled:
 		rec.Verdict = VerdictUnsupportedEndpoint
 		if rec.Note == "" {
-			rec.Note = "当前上游为 api.openai.com（API Key 按量接口），不走 ChatGPT OAuth 安全缓冲机制，无法用该响应头判定降智"
+			rec.Note = "API Key 按量接口，不适用降智检测"
 		}
 	case rec.SafetyBufferingEnabled:
 		rec.Verdict = VerdictNormal
 		if rec.Note == "" {
-			rec.Note = "返回 x-codex-safety-buffering-enabled: true，确认落在真实旗舰大模型"
+			rec.Note = "正常，使用的是真实旗舰大模型"
 		}
 	case !rec.MetadataObserved || !relayVerified:
 		rec.Verdict = VerdictUnverifiedRelay
 		if rec.Note == "" {
-			if rec.Transport == "websocket" && !rec.MetadataObserved {
-				rec.Note = "WebSocket 未收到 codex.response.metadata 元数据帧：中转站可能未透传该事件，无法判定是否降智"
-			} else {
-				rec.Note = "未观测到任何 x-codex-* 协议响应头：中转站可能默认剥离了自定义头（无法确认是中转站剥离还是账号降智）"
-			}
+			rec.Note = "中转站未透传检测信号，无法判断是否降智"
 		}
 	default:
 		rec.Verdict = VerdictDowngraded
 		if rec.Note == "" {
-			rec.Note = "前沿模型缺失 x-codex-safety-buffering-enabled: true，疑似被静默路由到小模型"
+			rec.Note = "疑似被偷偷切到小模型"
 		}
 	}
 
@@ -278,16 +306,65 @@ func (s *StateStore) Record(rec TurnRecord) StateSnapshot {
 		s.snapshot.RecentTurns = s.snapshot.RecentTurns[len(s.snapshot.RecentTurns)-MaxRecordedTurns:]
 	}
 	s.snapshot.UpdatedAt = rec.Timestamp
+
+	// Update persistent downgrade/recovery lifecycle ONLY on evaluated frontier turns.
+	if rec.FrontierModel && (rec.Verdict == VerdictNormal || rec.Verdict == VerdictDowngraded) {
+		s.snapshot.Retesting = false
+		s.snapshot.RetestRequestedAt = ""
+	}
+
+	prevDowngradeSince := s.snapshot.DowngradeSince
+	s.recomputeLocked()
+
+	// Lifecycle transition:
+	// 1) Confirmed downgraded -> record earliest DowngradeSince if not already set.
+	if s.snapshot.OverallVerdict == VerdictDowngraded {
+		if s.snapshot.DowngradeSince == "" {
+			s.snapshot.DowngradeSince = firstNonEmpty(s.snapshot.LastMissingAt, rec.Timestamp)
+		}
+		s.snapshot.RecoveredAt = ""
+	} else if s.snapshot.OverallVerdict == VerdictNormal && prevDowngradeSince != "" {
+		// 2) Previously confirmed downgraded, now observed Normal -> RECOVERED!
+		s.snapshot.LastDowngradeSince = prevDowngradeSince
+		s.snapshot.RecoveredAt = firstNonEmpty(s.snapshot.LastNormalAt, rec.Timestamp)
+		s.snapshot.DowngradeSince = ""
+		s.buildHumanSummaryLocked()
+	} else if s.snapshot.OverallVerdict == VerdictSuspect && prevDowngradeSince != "" {
+		// Re-testing after a known downgrade: first miss already tells us it hasn't recovered yet.
+		s.snapshot.DowngradeSince = prevDowngradeSince
+		s.buildHumanSummaryLocked()
+	}
+
+	_ = s.persistLocked()
+	return s.cloneLocked()
+}
+
+// StartRetest prepares a fresh recovery check while preserving DowngradeSince
+// (and VerifiedUpstreams) so the user can check days later whether they recovered.
+func (s *StateStore) StartRetest() StateSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	nowStr := s.now().Format(time.RFC3339)
+	s.snapshot.RecentTurns = []TurnRecord{}
+	s.snapshot.Retesting = true
+	s.snapshot.RetestRequestedAt = nowStr
+	s.snapshot.UpdatedAt = nowStr
 	s.recomputeLocked()
 	_ = s.persistLocked()
 	return s.cloneLocked()
 }
 
+// Clear wipes everything (for switching to a different account or relay).
 func (s *StateStore) Clear() StateSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.snapshot.RecentTurns = []TurnRecord{}
 	s.snapshot.VerifiedUpstreams = map[string]bool{}
+	s.snapshot.DowngradeSince = ""
+	s.snapshot.RecoveredAt = ""
+	s.snapshot.LastDowngradeSince = ""
+	s.snapshot.Retesting = false
+	s.snapshot.RetestRequestedAt = ""
 	s.snapshot.UpdatedAt = s.now().Format(time.RFC3339)
 	s.recomputeLocked()
 	_ = s.persistLocked()
@@ -298,6 +375,7 @@ func (s *StateStore) Snapshot() StateSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.recomputeStaleLocked()
+	s.buildHumanSummaryLocked()
 	return s.cloneLocked()
 }
 
@@ -319,9 +397,12 @@ func (s *StateStore) recomputeStaleLocked() {
 	if snap.FrontierTurns == 0 {
 		return
 	}
-	lastTS := snap.LastNormalAt
-	if snap.LastMissingAt > lastTS {
-		lastTS = snap.LastMissingAt
+	lastTS := snap.LastCheckedAt
+	if lastTS == "" {
+		lastTS = snap.LastNormalAt
+		if snap.LastMissingAt > lastTS {
+			lastTS = snap.LastMissingAt
+		}
 	}
 	if lastTS == "" {
 		return
@@ -346,6 +427,7 @@ func (s *StateStore) recomputeLocked() {
 	snap.ConsecutiveMisses = 0
 	snap.LastNormalAt = ""
 	snap.LastMissingAt = ""
+	snap.LastCheckedAt = ""
 	snap.LastModel = ""
 	snap.MixedPoolWarning = ""
 	snap.Stale = false
@@ -367,29 +449,28 @@ func (s *StateStore) recomputeLocked() {
 	recentEvaluated := make([]recentFrontierOutcome, 0, 12)
 
 	for _, t := range snap.RecentTurns {
+		if !t.FrontierModel {
+			continue
+		}
 		if t.RequestedModel != "" {
 			snap.LastModel = t.RequestedModel
 		} else if t.ResponseModel != "" {
 			snap.LastModel = t.ResponseModel
 		}
-		if !t.FrontierModel {
-			continue
-		}
 		upHost := normalizeHost(t.Upstream)
 		if IsOpenAIAPIKeyHost(upHost) && !t.SafetyBufferingEnabled {
 			unsupportedEndpointTurns++
+			snap.LastCheckedAt = t.Timestamp
 			continue
 		}
-		if t.Verdict == VerdictUnverifiedRelay {
+		if t.Verdict == VerdictUnverifiedRelay || !t.MetadataObserved {
 			snap.FrontierUnverifiedTurns++
-			continue
-		}
-		if !t.MetadataObserved {
-			snap.FrontierUnverifiedTurns++
+			snap.LastCheckedAt = t.Timestamp
 			continue
 		}
 
 		snap.FrontierTurns++
+		snap.LastCheckedAt = t.Timestamp
 		if t.SafetyBufferingEnabled {
 			snap.FrontierNormalTurns++
 			snap.ConsecutiveMisses = 0
@@ -400,7 +481,6 @@ func (s *StateStore) recomputeLocked() {
 			snap.FrontierMissingTurns++
 			turnTime, parseErr := time.Parse(time.RFC3339, t.Timestamp)
 			if parseErr == nil && !lastMissTime.IsZero() && turnTime.Sub(lastMissTime) > MissChainTTL {
-				// Gap exceeds TTL: start a fresh consecutive-miss chain.
 				snap.ConsecutiveMisses = 1
 			} else {
 				snap.ConsecutiveMisses++
@@ -428,32 +508,81 @@ func (s *StateStore) recomputeLocked() {
 			}
 		}
 		if hasNormal && hasMiss && snap.ConsecutiveMisses == 0 {
-			snap.MixedPoolWarning = "最近 10 轮前沿模型观测中同时出现正常与缺失信号：当前多号轮询池可能混有部分降智账号，单次正常回复重置了连续缺失计数。"
+			snap.MixedPoolWarning = "你连的可能是多号中转池：刚才正常，但最近几次里夹杂过降智号。"
 		}
 	}
 
 	switch {
 	case snap.FrontierTurns == 0 && unsupportedEndpointTurns > 0:
 		snap.OverallVerdict = VerdictUnsupportedEndpoint
-		snap.OverallSummary = "当前指向 api.openai.com（API Key 按量计费接口），该接口不经过 ChatGPT OAuth 安全缓冲层，不适用 x-codex-safety-buffering-enabled 降智判定。"
 	case snap.FrontierTurns == 0 && snap.FrontierUnverifiedTurns > 0:
 		snap.OverallVerdict = VerdictUnverifiedRelay
-		snap.OverallSummary = "已观测到前沿模型对话，但上游未返回任何 x-codex-* 响应头或 WS codex.response.metadata 帧：当前中转站很可能默认剥离了自定义响应头（无法确认是否降智，请确认中转站已放行 x-codex-safety-buffering-enabled）。"
 	case snap.FrontierTurns == 0:
 		snap.OverallVerdict = VerdictNoData
-		snap.OverallSummary = "尚未观测到经旁路代理的前沿模型对话（如 gpt-6.3-astra / gpt-6.2-sol）。正常发一轮 Codex 消息即可零消耗自动检测。"
 	case snap.ConsecutiveMisses == 0:
 		snap.OverallVerdict = VerdictNormal
-		snap.OverallSummary = "正常：最近前沿模型回合均返回 x-codex-safety-buffering-enabled: true，未发生隐性降智路由。"
 	case snap.ConsecutiveMisses == 1:
 		snap.OverallVerdict = VerdictSuspect
-		snap.OverallSummary = "疑似降智（1/2）：最近 1 次前沿模型回合缺失 x-codex-safety-buffering-enabled: true，建议再观察 1 轮确认。"
 	default:
 		snap.OverallVerdict = VerdictDowngraded
-		snap.OverallSummary = "已确认降智：前沿模型连续多次缺失 x-codex-safety-buffering-enabled: true，当前账号/线路很可能被静默路由至小模型。"
 	}
 
 	s.recomputeStaleLocked()
+	s.buildHumanSummaryLocked()
+}
+
+func (s *StateStore) buildHumanSummaryLocked() {
+	snap := &s.snapshot
+	now := s.now()
+
+	switch snap.OverallVerdict {
+	case VerdictUnsupportedEndpoint:
+		snap.OverallSummary = "当前是按量付费 API Key 接口（api.openai.com），不存在 ChatGPT 账号降智问题，无需检测。"
+	case VerdictUnverifiedRelay:
+		snap.OverallSummary = "你连的中转站过滤掉了检测信号，所以暂时没法判断是否降智（不是说你降智了）。"
+	case VerdictNoData:
+		if snap.Retesting && snap.DowngradeSince != "" {
+			dur := ""
+			if ts, err := time.Parse(time.RFC3339, snap.DowngradeSince); err == nil {
+				dur = "（已降智 " + FormatHumanDuration(now.Sub(ts)) + "）"
+			}
+			snap.OverallSummary = "正在等待复测" + dur + "：去 Codex 随便发一句话，这里会自动告诉你有没有恢复。"
+		} else if snap.Retesting {
+			snap.OverallSummary = "正在等待重新检测：去 Codex 随便发一句话，这里会自动刷新结果。"
+		} else {
+			snap.OverallSummary = "还没有检测记录。正常跟 Codex 聊一句话，这里就会自动告诉你有没有降智。"
+		}
+	case VerdictNormal:
+		if snap.RecoveredAt != "" && snap.LastDowngradeSince != "" {
+			durText := ""
+			tStart, err1 := time.Parse(time.RFC3339, snap.LastDowngradeSince)
+			tEnd, err2 := time.Parse(time.RFC3339, snap.RecoveredAt)
+			if err1 == nil && err2 == nil && tEnd.After(tStart) {
+				durText = "（此前降智持续了 " + FormatHumanDuration(tEnd.Sub(tStart)) + "）"
+			}
+			snap.OverallSummary = "已恢复正常！" + durText + "现在用的是真实的旗舰大模型，放心使用。"
+		} else {
+			snap.OverallSummary = "当前没有降智，正在使用真实的旗舰大模型，可以放心用。"
+		}
+	case VerdictSuspect:
+		if snap.DowngradeSince != "" {
+			dur := ""
+			if ts, err := time.Parse(time.RFC3339, snap.DowngradeSince); err == nil {
+				dur = "（自首次发现起已持续 " + FormatHumanDuration(now.Sub(ts)) + "）"
+			}
+			snap.OverallSummary = "刚刚复测仍异常，大概率还没恢复" + dur + "，再聊一句即可最终确认。"
+		} else {
+			snap.OverallSummary = "刚刚有 1 次疑似降智，请再跟 Codex 聊一句即可确认。"
+		}
+	case VerdictDowngraded:
+		dur := ""
+		if snap.DowngradeSince != "" {
+			if ts, err := time.Parse(time.RFC3339, snap.DowngradeSince); err == nil {
+				dur = "已持续 " + FormatHumanDuration(now.Sub(ts)) + "。"
+			}
+		}
+		snap.OverallSummary = "确认已被降智（被偷偷切到小模型了）。" + dur + "建议先停用此号，过几天点下方“复测是否恢复”再试一句。"
+	}
 }
 
 func (s *StateStore) persistLocked() error {

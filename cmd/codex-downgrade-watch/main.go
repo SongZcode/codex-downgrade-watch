@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	appVersion        = "1.1.0"
+	appVersion        = "1.2.0"
 	defaultListenAddr = "127.0.0.1:18765"
 	officialUpstream  = "https://chatgpt.com/backend-api/codex"
 	openAIAPIUpstream = "https://api.openai.com/v1"
@@ -122,6 +122,8 @@ func main() {
 		err = runMCP(args)
 	case "status":
 		err = runStatus(args)
+	case "retest":
+		err = runRetest(args)
 	case "clear":
 		err = runClear(args)
 	case "install":
@@ -152,7 +154,8 @@ func printUsage() {
   codex-downgrade-watch proxy     [--codex-home ~/.codex] [--listen 127.0.0.1:18765] [--upstream official|https://...] [--state path] [--allow-remote]
   codex-downgrade-watch daemon    <start|stop|status> [--codex-home ~/.codex]
   codex-downgrade-watch mcp       [--codex-home ~/.codex] [--no-auto-proxy]
-  codex-downgrade-watch status    [--codex-home ~/.codex] [--json] [--limit 10]
+  codex-downgrade-watch status    [--codex-home ~/.codex] [--verbose] [--json] [--limit 10]
+  codex-downgrade-watch retest    [--codex-home ~/.codex]
   codex-downgrade-watch clear     [--codex-home ~/.codex]
   codex-downgrade-watch install   [--codex-home ~/.codex] [--upstream auto|official|openai-api|URL] [--listen 127.0.0.1:18765] [--no-route] [--daemon] [--autostart]
   codex-downgrade-watch uninstall [--codex-home ~/.codex]
@@ -385,10 +388,27 @@ func isAddrInUseErr(err error) bool {
 	return strings.Contains(msg, "address already in use") || strings.Contains(msg, "only one usage of each socket address")
 }
 
+func formatLocalTime(iso string) string {
+	if iso == "" {
+		return "-"
+	}
+	t, err := time.Parse(time.RFC3339, iso)
+	if err != nil {
+		return iso
+	}
+	lt := t.In(time.Local)
+	now := time.Now().In(time.Local)
+	if lt.Year() == now.Year() && lt.YearDay() == now.YearDay() {
+		return "今天 " + lt.Format("15:04")
+	}
+	return lt.Format("01-02 15:04")
+}
+
 func runStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	codexHome := fs.String("codex-home", defaultCodexHome(), "Codex home directory")
 	asJSON := fs.Bool("json", false, "Output raw JSON")
+	verbose := fs.Bool("verbose", false, "Show technical headers, protocol, tokens, and skipped turns")
 	limit := fs.Int("limit", 10, "Recent turns to display")
 	_ = fs.Parse(args)
 
@@ -413,7 +433,7 @@ func runStatus(args []string) error {
 				ListenAddr:     cfg.ListenAddr,
 				UpstreamURL:    cfg.UpstreamURL,
 				OverallVerdict: observer.VerdictNoData,
-				OverallSummary: "尚未观测到经旁路代理的前沿模型对话（0 额外 Token 消耗）。",
+				OverallSummary: "还没有检测记录。正常跟 Codex 聊一句话，这里就会自动告诉你有没有降智。",
 				RecentTurns:    []observer.TurnRecord{},
 			}
 		}
@@ -426,47 +446,139 @@ func runStatus(args []string) error {
 		return enc.Encode(snap)
 	}
 
-	fmt.Printf("Codex 零消耗降智检测状态 (v%s)\n", appVersion)
-	fmt.Printf("  总体判定: %s\n", snap.OverallVerdict)
-	fmt.Printf("  说明:     %s\n", snap.OverallSummary)
+	headline := "还没有检测记录"
+	switch snap.OverallVerdict {
+	case observer.VerdictNormal:
+		if snap.RecoveredAt != "" {
+			headline = "🎉 已恢复正常！"
+		} else {
+			headline = "✅ 没有降智，正常使用中"
+		}
+	case observer.VerdictSuspect:
+		headline = "⚠️ 疑似降智，请再聊 1 句确认"
+	case observer.VerdictDowngraded:
+		headline = "🚨 已被降智（偷偷切到小模型了）"
+	case observer.VerdictUnverifiedRelay:
+		headline = "❓ 当前中转站不支持检测"
+	case observer.VerdictUnsupportedEndpoint:
+		headline = "ℹ️ API Key 模式无需检测"
+	default:
+		if snap.Retesting {
+			headline = "🔍 等待复测中…"
+		}
+	}
+
+	fmt.Printf("%s\n", headline)
+	fmt.Printf("  %s\n", snap.OverallSummary)
+	if snap.LastCheckedAt != "" {
+		fmt.Printf("  最近检测: %s", formatLocalTime(snap.LastCheckedAt))
+		if snap.LastModel != "" {
+			fmt.Printf("（%s）", snap.LastModel)
+		}
+		fmt.Println()
+	}
+	if snap.DowngradeSince != "" && snap.OverallVerdict != observer.VerdictNormal {
+		if ts, err := time.Parse(time.RFC3339, snap.DowngradeSince); err == nil {
+			fmt.Printf("  已降智:   %s（自 %s 起）\n", observer.FormatHumanDuration(time.Since(ts)), formatLocalTime(snap.DowngradeSince))
+		}
+	}
+	if snap.RecoveredAt != "" && snap.OverallVerdict == observer.VerdictNormal {
+		fmt.Printf("  恢复时间: %s\n", formatLocalTime(snap.RecoveredAt))
+	}
 	if snap.MixedPoolWarning != "" {
-		fmt.Printf("  号池告警: %s\n", snap.MixedPoolWarning)
+		fmt.Printf("  提示:     %s\n", snap.MixedPoolWarning)
 	}
-	if snap.Stale {
-		fmt.Printf("  时效提示: 最近观测距今已超过 24 小时，建议发一轮新对话刷新。\n")
+	if snap.Stale && snap.OverallVerdict != observer.VerdictNoData {
+		fmt.Printf("  提示:     上次检测已是 24 小时前，发一句对话即可看今天是否恢复。\n")
 	}
-	proxyState := "未运行（仅读取本地历史快照）"
-	if proxyAlive {
-		proxyState = "运行中"
+	if !proxyAlive {
+		fmt.Printf("  注意:     本地监听代理当前未运行（可运行 `codex-downgrade-watch daemon start`）。\n")
 	}
-	fmt.Printf("  代理状态: %s — http://%s -> %s\n", proxyState, snap.ListenAddr, snap.UpstreamURL)
-	fmt.Printf("  统计:     前沿回合 %d（正常 %d / 缺失 %d / 连续缺失 %d / 未透传 %d）\n",
-		snap.FrontierTurns, snap.FrontierNormalTurns, snap.FrontierMissingTurns, snap.ConsecutiveMisses, snap.FrontierUnverifiedTurns)
-	if len(snap.RecentTurns) == 0 {
+	fmt.Printf("  网页看板: http://%s%sstatus\n", snap.ListenAddr, observer.ControlPrefix)
+
+	if *verbose {
+		fmt.Printf("\n[技术详情] 上游: %s · 前沿回合 %d（正常 %d / 缺失 %d / 连续缺失 %d / 未透传 %d）\n",
+			snap.UpstreamURL, snap.FrontierTurns, snap.FrontierNormalTurns, snap.FrontierMissingTurns, snap.ConsecutiveMisses, snap.FrontierUnverifiedTurns)
+		start := 0
+		if *limit > 0 && len(snap.RecentTurns) > *limit {
+			start = len(snap.RecentTurns) - *limit
+		}
+		for i := len(snap.RecentTurns) - 1; i >= start; i-- {
+			t := snap.RecentTurns[i]
+			sb := "缺失"
+			if !t.MetadataObserved {
+				sb = "无元数据"
+			} else if t.SafetyBufferingEnabled {
+				sb = "true"
+			} else if t.Verdict == observer.VerdictUnverifiedRelay {
+				sb = "未透传"
+			}
+			m := t.RequestedModel
+			if m == "" {
+				m = t.ResponseModel
+			}
+			fmt.Printf("  [%s] %-9s %-18s safety_buf=%-4s faster=%-10s out=%-4d rsn=%-4d -> %s\n",
+				formatLocalTime(t.Timestamp), t.Transport, m, sb, t.FasterModel, t.OutputTokens, t.ReasoningTokens, t.Verdict)
+		}
+		return nil
+	}
+
+	// Default clean human list: filter out skipped system/small-model turns.
+	var shown []observer.TurnRecord
+	for _, t := range snap.RecentTurns {
+		if t.Verdict != observer.VerdictSkipped {
+			shown = append(shown, t)
+		}
+	}
+	if len(shown) == 0 {
 		return nil
 	}
 	start := 0
-	if *limit > 0 && len(snap.RecentTurns) > *limit {
-		start = len(snap.RecentTurns) - *limit
+	if *limit > 0 && len(shown) > *limit {
+		start = len(shown) - *limit
 	}
-	fmt.Printf("\n最近 %d 轮观测记录:\n", len(snap.RecentTurns)-start)
-	for i := len(snap.RecentTurns) - 1; i >= start; i-- {
-		t := snap.RecentTurns[i]
-		sb := "缺失"
-		if !t.MetadataObserved {
-			sb = "无元数据"
-		} else if t.SafetyBufferingEnabled {
-			sb = "true"
-		} else if t.Verdict == observer.VerdictUnverifiedRelay {
-			sb = "未透传"
-		}
+	fmt.Printf("\n最近检测记录:\n")
+	for i := len(shown) - 1; i >= start; i-- {
+		t := shown[i]
 		m := t.RequestedModel
 		if m == "" {
 			m = t.ResponseModel
 		}
-		fmt.Printf("  [%s] %-9s %-15s safety_buf=%-4s faster=%-10s out=%-4d rsn=%-4d -> %s\n",
-			t.Timestamp, t.Transport, m, sb, t.FasterModel, t.OutputTokens, t.ReasoningTokens, t.Verdict)
+		badge := "未知"
+		switch t.Verdict {
+		case observer.VerdictNormal:
+			badge = "✅ 正常"
+		case observer.VerdictDowngraded:
+			badge = "❌ 降智"
+		case observer.VerdictUnverifiedRelay:
+			badge = "❓ 中转不支持"
+		case observer.VerdictUnsupportedEndpoint:
+			badge = "ℹ️ API Key 不适用"
+		}
+		fmt.Printf("  %-12s  %-16s  %s\n", formatLocalTime(t.Timestamp), m, badge)
 	}
+	return nil
+}
+
+func runRetest(args []string) error {
+	fs := flag.NewFlagSet("retest", flag.ExitOnError)
+	codexHome := fs.String("codex-home", defaultCodexHome(), "Codex home directory")
+	_ = fs.Parse(args)
+	cfg := loadWatchConfig(*codexHome)
+	client := &http.Client{Timeout: 2 * time.Second}
+	if resp, err := client.Post("http://"+cfg.ListenAddr+observer.ControlPrefix+"retest", "application/json", nil); err == nil {
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			fmt.Println("已进入复测模式：现在去 Codex 正常发一句话，就会自动告诉你有没有恢复。")
+			return nil
+		}
+	}
+	st, err := observer.NewStateStore(cfg.StatePath, cfg.ListenAddr, cfg.UpstreamURL)
+	if err != nil {
+		return err
+	}
+	st.StartRetest()
+	fmt.Println("已进入复测模式：现在去 Codex 正常发一句话，就会自动告诉你有没有恢复。")
 	return nil
 }
 
@@ -537,20 +649,20 @@ func runInstall(args []string) error {
 	}
 	skillContent := strings.TrimSpace(`---
 name: check-downgrade
-description: 当用户询问当前 Codex 是否被降智、是否被静默路由到小模型、或想查看最近对话的 x-codex-safety-buffering-enabled 响应头记录时启用。零额外探测请求。
+description: 当用户问“我降智了吗”“有没有被切到小模型”“我的号恢复了吗”“帮我复测一下”时启用。直接给大白话结论，零额外探测消耗。
 ---
 
-# Codex 零消耗降智检测（check-downgrade）
+# Codex 降智检测（check-downgrade）
 
-通过 MCP 工具 `+"`codex_downgrade_watch`"+` 读取本地透明旁路监听器被动采集的真实响应头与 WebSocket `+"`codex.response.metadata`"+` 元数据，**不发起任何额外上游探测请求**。
+通过 MCP 工具 `+"`codex_downgrade_watch`"+` 直接读取本地检测结果，不发任何额外测试请求。
 
-## 步骤
-1. 调用 `+"`check_codex_downgrade_status`"+`（如需明细调用 `+"`get_codex_recent_turns`"+`）。
-2. 用简洁中文汇报：
-   - 总体结论：`+"`normal`"+`（正常）/ `+"`suspect`"+`（疑似降智 1/2）/ `+"`downgraded`"+`（已确认降智）/ `+"`unverified_relay`"+`（中转站未透传 x-codex-* 响应头，无法判定）/ `+"`unsupported_endpoint`"+`（api.openai.com API Key 接口不适用）/ `+"`no_data`"+`（暂无记录）。
-   - 若存在 `+"`mixed_pool_warning`"+` 或 `+"`stale: true`"+`，一并明确提醒用户。
-   - 展示最近几轮的模型、协议、`+"`x-codex-safety-buffering-enabled`"+`、`+"`faster-model`"+`、推理 Token 数与时间。
-3. **不要**自行向模型发起额外探测对话或消耗额外 Token。
+## 回复原则（务必极简、说人话！）
+1. 调用 `+"`check_codex_downgrade_status`"+`（若用户明确要求复测是否恢复，先调用 `+"`start_codex_recovery_retest`"+` 并提示用户再发一句对话）。
+2. **只用 2~3 句大白话直接回答两件事**：
+   - **现在降智了没有**：正常 / 疑似降智（再聊 1 句确认）/ 已确认降智 / 中转站不支持检测 / 暂无记录。
+   - **持续与恢复情况**：如果降智过，告诉用户持续了多久、有没有恢复（有 `+"`recovered_at`"+` 就直接报喜）；如果 `+"`mixed_pool_warning`"+` 非空，顺手提醒一句“中转号池里可能混有降智号”。
+3. **除非用户主动追问技术原理**，否则**不要**堆砌 `+"`x-codex-safety-buffering-enabled`"+`、`+"`faster-model`"+`、`+"`reasoning_tokens`"+`、`+"`codex-auto-review`"+`、`+"`websocket`"+` 等技术参数。
+4. **不要**自行向模型发起额外探测请求。
 `) + "\n"
 	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(skillContent), 0o600); err != nil {
 		return err

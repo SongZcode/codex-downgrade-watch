@@ -14,7 +14,7 @@ import (
 	"codex-downgrade-watch/internal/observer"
 )
 
-const ServerVersion = "1.1.0"
+const ServerVersion = "1.2.0"
 
 // Server implements a minimal zero-runtime-dependency MCP stdio server
 // (supporting both NDJSON and Content-Length framing for full Codex CLI / Desktop compatibility).
@@ -214,6 +214,14 @@ func (s *Server) dispatch(req *rpcRequest) rpcResponse {
 						},
 					},
 					{
+						"name":        "start_codex_recovery_retest",
+						"description": "进入“复测是否恢复”模式（保留首次降智时间以计算持续天数，清空旧对话噪音，等待用户下一句正常对话自动判断是否已恢复）。",
+						"inputSchema": map[string]any{
+							"type":       "object",
+							"properties": map[string]any{},
+						},
+					},
+					{
 						"name":        "clear_codex_downgrade_history",
 						"description": "清空本地被动观测记录（切换账号或更换中转站后用于重新开始观测）。",
 						"inputSchema": map[string]any{
@@ -255,8 +263,13 @@ func (s *Server) handleToolCall(id json.RawMessage, name string, rawArgs json.Ra
 			"frontier_missing_turns":     snap.FrontierMissingTurns,
 			"frontier_unverified_turns":  snap.FrontierUnverifiedTurns,
 			"last_model":                 snap.LastModel,
+			"last_checked_at":            snap.LastCheckedAt,
 			"last_normal_at":             snap.LastNormalAt,
 			"last_missing_at":            snap.LastMissingAt,
+			"downgrade_since":            snap.DowngradeSince,
+			"recovered_at":               snap.RecoveredAt,
+			"last_downgrade_since":       snap.LastDowngradeSince,
+			"retesting":                  snap.Retesting,
 			"mixed_pool_warning":         snap.MixedPoolWarning,
 			"stale":                      snap.Stale,
 			"upstream_url":               snap.UpstreamURL,
@@ -298,6 +311,20 @@ func (s *Server) handleToolCall(id json.RawMessage, name string, rawArgs json.Ra
 			"extra_tokens_consumed": 0,
 		})
 
+	case "start_codex_recovery_retest":
+		snap, ok, errMsg := s.startRetest()
+		res := map[string]any{
+			"retesting":             ok,
+			"downgrade_since":       snap.DowngradeSince,
+			"overall_summary":       snap.OverallSummary,
+			"extra_upstream_calls":  0,
+			"extra_tokens_consumed": 0,
+		}
+		if errMsg != "" {
+			res["error"] = errMsg
+		}
+		return toolJSONResult(id, res)
+
 	case "clear_codex_downgrade_history":
 		snap, cleared, errMsg := s.clearHistory()
 		res := map[string]any{
@@ -318,6 +345,34 @@ func (s *Server) handleToolCall(id json.RawMessage, name string, rawArgs json.Ra
 			Error:   &rpcError{Code: -32602, Message: "unknown tool: " + name},
 		}
 	}
+}
+
+func (s *Server) startRetest() (observer.StateSnapshot, bool, string) {
+	if st := s.getStore(); st != nil {
+		return st.StartRetest(), true, ""
+	}
+	if s.statusURL != "" {
+		retestURL := strings.TrimRight(s.statusURL, "/") + "/retest"
+		client := &http.Client{Timeout: 3 * time.Second}
+		if resp, err := client.Post(retestURL, "application/json", nil); err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				var snap observer.StateSnapshot
+				if json.NewDecoder(resp.Body).Decode(&snap) == nil {
+					return snap, true, ""
+				}
+				return observer.StateSnapshot{OverallVerdict: observer.VerdictNoData, Retesting: true}, true, ""
+			}
+		}
+	}
+	if s.statePath != "" {
+		st, err := observer.NewStateStore(s.statePath, "", "")
+		if err != nil {
+			return observer.StateSnapshot{OverallVerdict: observer.VerdictNoData}, false, err.Error()
+		}
+		return st.StartRetest(), true, ""
+	}
+	return observer.StateSnapshot{OverallVerdict: observer.VerdictNoData}, false, "no live proxy or state file available"
 }
 
 func (s *Server) clearHistory() (observer.StateSnapshot, bool, string) {
