@@ -3,16 +3,21 @@
 package observer
 
 import (
+	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
+	"sync"
 
 	"golang.org/x/sys/windows/registry"
 )
 
+var pacWarnOnce sync.Once
+
 // resolveProxyFunc returns http.ProxyFromEnvironment when proxy env vars are
 // configured, otherwise falls back to Windows Internet Settings system proxy
-// (so users running Clash System Proxy without TUN work seamlessly).
+// (supporting HTTP, HTTPS, and SOCKS5 entries plus wildcard bypass rules).
 func resolveProxyFunc() func(*http.Request) (*url.URL, error) {
 	return func(req *http.Request) (*url.URL, error) {
 		if u, err := http.ProxyFromEnvironment(req); err != nil || u != nil {
@@ -22,7 +27,7 @@ func resolveProxyFunc() func(*http.Request) (*url.URL, error) {
 			return nil, nil
 		}
 		host := strings.ToLower(req.URL.Hostname())
-		if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+		if isLoopbackHost(host) {
 			return nil, nil
 		}
 		return readWindowsSystemProxy(req.URL)
@@ -38,6 +43,11 @@ func readWindowsSystemProxy(target *url.URL) (*url.URL, error) {
 
 	enabled, _, err := k.GetIntegerValue("ProxyEnable")
 	if err != nil || enabled == 0 {
+		if pac, _, pErr := k.GetStringValue("AutoConfigURL"); pErr == nil && strings.TrimSpace(pac) != "" {
+			pacWarnOnce.Do(func() {
+				fmt.Fprintf(os.Stderr, "[codex-downgrade-watch] note: detected Windows PAC AutoConfigURL (%s); PAC scripts are not evaluated automatically — set HTTPS_PROXY if direct connections fail.\n", strings.TrimSpace(pac))
+			})
+		}
 		return nil, nil
 	}
 	server, _, err := k.GetStringValue("ProxyServer")
@@ -45,7 +55,7 @@ func readWindowsSystemProxy(target *url.URL) (*url.URL, error) {
 		return nil, nil
 	}
 	if override, _, oErr := k.GetStringValue("ProxyOverride"); oErr == nil && override != "" {
-		if matchesWindowsBypass(target.Hostname(), override) {
+		if matchesBypassList(target.Hostname(), override, ";") {
 			return nil, nil
 		}
 	}
@@ -53,23 +63,24 @@ func readWindowsSystemProxy(target *url.URL) (*url.URL, error) {
 	if proxyAddr == "" {
 		return nil, nil
 	}
-	if !strings.Contains(proxyAddr, "://") {
-		proxyAddr = "http://" + proxyAddr
-	}
 	return url.Parse(proxyAddr)
 }
 
 func pickWindowsProxyEntry(raw, scheme string) string {
 	if !strings.Contains(raw, "=") {
+		if !strings.Contains(raw, "://") {
+			return "http://" + raw
+		}
 		return raw
 	}
 	want := strings.ToLower(scheme)
-	if want == "wss" {
+	switch want {
+	case "wss":
 		want = "https"
-	} else if want == "ws" {
+	case "ws":
 		want = "http"
 	}
-	var fallback string
+	var httpFallback, socksFallback string
 	for _, part := range strings.Split(raw, ";") {
 		part = strings.TrimSpace(part)
 		if part == "" {
@@ -81,32 +92,32 @@ func pickWindowsProxyEntry(raw, scheme string) string {
 		}
 		k := strings.ToLower(strings.TrimSpace(kv[0]))
 		v := strings.TrimSpace(kv[1])
-		if k == want {
-			return v
-		}
-		if fallback == "" && (k == "https" || k == "http") {
-			fallback = v
-		}
-	}
-	return fallback
-}
-
-func matchesWindowsBypass(host, override string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
-	for _, rule := range strings.Split(override, ";") {
-		r := strings.ToLower(strings.TrimSpace(rule))
-		if r == "" {
+		if v == "" {
 			continue
 		}
-		if r == "<local>" && !strings.Contains(h, ".") {
-			return true
+		if k == want {
+			if !strings.Contains(v, "://") {
+				return "http://" + v
+			}
+			return v
 		}
-		if r == h {
-			return true
+		if httpFallback == "" && (k == "https" || k == "http") {
+			if !strings.Contains(v, "://") {
+				httpFallback = "http://" + v
+			} else {
+				httpFallback = v
+			}
 		}
-		if strings.HasPrefix(r, "*.") && strings.HasSuffix(h, r[1:]) {
-			return true
+		if socksFallback == "" && (k == "socks" || k == "socks5" || k == "socks4") {
+			if !strings.Contains(v, "://") {
+				socksFallback = "socks5://" + v
+			} else {
+				socksFallback = v
+			}
 		}
 	}
-	return false
+	if httpFallback != "" {
+		return httpFallback
+	}
+	return socksFallback
 }

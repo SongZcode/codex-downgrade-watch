@@ -8,16 +8,20 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"codex-downgrade-watch/internal/observer"
 )
 
-// Server implements a minimal zero-dependency MCP stdio server (supporting both
-// NDJSON and Content-Length framing for full Codex CLI / Desktop compatibility).
+const ServerVersion = "1.1.0"
+
+// Server implements a minimal zero-runtime-dependency MCP stdio server
+// (supporting both NDJSON and Content-Length framing for full Codex CLI / Desktop compatibility).
 type Server struct {
 	statePath  string
 	statusURL  string
+	storeMu    sync.RWMutex
 	store      *observer.StateStore
 	in         *bufio.Reader
 	out        io.Writer
@@ -32,6 +36,20 @@ func NewServer(statePath, statusURL string, store *observer.StateStore, in io.Re
 		in:        bufio.NewReaderSize(in, 256*1024),
 		out:       out,
 	}
+}
+
+// SetStore attaches or updates the live in-process StateStore (e.g. after
+// automatic failover takeover when another Codex window closes).
+func (s *Server) SetStore(st *observer.StateStore) {
+	s.storeMu.Lock()
+	s.store = st
+	s.storeMu.Unlock()
+}
+
+func (s *Server) getStore() *observer.StateStore {
+	s.storeMu.RLock()
+	defer s.storeMu.RUnlock()
+	return s.store
 }
 
 type rpcRequest struct {
@@ -138,22 +156,35 @@ func (s *Server) writeMessage(resp rpcResponse) error {
 func (s *Server) dispatch(req *rpcRequest) rpcResponse {
 	switch req.Method {
 	case "initialize":
+		protoVer := "2024-11-05"
+		if len(req.Params) > 0 {
+			var p struct {
+				ProtocolVersion string `json:"protocolVersion"`
+			}
+			if json.Unmarshal(req.Params, &p) == nil && strings.TrimSpace(p.ProtocolVersion) != "" {
+				protoVer = strings.TrimSpace(p.ProtocolVersion)
+			}
+		}
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
-				"protocolVersion": "2024-11-05",
+				"protocolVersion": protoVer,
 				"capabilities": map[string]any{
 					"tools": map[string]any{},
 				},
 				"serverInfo": map[string]any{
 					"name":    "codex-downgrade-watch",
-					"version": "1.0.0",
+					"version": ServerVersion,
 				},
 			},
 		}
 	case "ping":
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
+	case "resources/list":
+		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"resources": []any{}}}
+	case "prompts/list":
+		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"prompts": []any{}}}
 	case "tools/list":
 		return rpcResponse{
 			JSONRPC: "2.0",
@@ -162,7 +193,7 @@ func (s *Server) dispatch(req *rpcRequest) rpcResponse {
 				"tools": []map[string]any{
 					{
 						"name":        "check_codex_downgrade_status",
-						"description": "零额外 Token 消耗检查 Codex 当前是否被静默降智路由到小模型（基于本地被动监听到的上游 x-codex-safety-buffering-enabled 响应头 / WS codex.response.metadata 帧）。",
+						"description": "零额外探测请求检查 Codex 当前是否被静默降智路由到小模型（读取本地透明旁路监听器被动采集的 x-codex-safety-buffering-enabled 响应头 / WS codex.response.metadata 帧）。",
 						"inputSchema": map[string]any{
 							"type":       "object",
 							"properties": map[string]any{},
@@ -170,7 +201,7 @@ func (s *Server) dispatch(req *rpcRequest) rpcResponse {
 					},
 					{
 						"name":        "get_codex_recent_turns",
-						"description": "查看最近 N 轮被动观测到的 Codex 对话元数据（模型、协议、x-codex-safety-buffering-enabled、faster-model、reasoning_tokens、判定结果），零额外 Token 消耗。",
+						"description": "查看最近 N 轮被动观测到的 Codex 对话元数据（模型、协议、x-codex-safety-buffering-enabled、faster-model、reasoning_tokens、判定结果），不发起任何上游调用。",
 						"inputSchema": map[string]any{
 							"type": "object",
 							"properties": map[string]any{
@@ -214,21 +245,26 @@ func (s *Server) dispatch(req *rpcRequest) rpcResponse {
 func (s *Server) handleToolCall(id json.RawMessage, name string, rawArgs json.RawMessage) rpcResponse {
 	switch name {
 	case "check_codex_downgrade_status":
-		snap := s.loadLatestSnapshot()
+		snap, source := s.loadLatestSnapshot()
 		summary := map[string]any{
-			"overall_verdict":        snap.OverallVerdict,
-			"overall_summary":        snap.OverallSummary,
-			"consecutive_misses":     snap.ConsecutiveMisses,
-			"frontier_turns":         snap.FrontierTurns,
-			"frontier_normal_turns":  snap.FrontierNormalTurns,
-			"frontier_missing_turns": snap.FrontierMissingTurns,
-			"last_model":             snap.LastModel,
-			"last_normal_at":         snap.LastNormalAt,
-			"last_missing_at":        snap.LastMissingAt,
-			"upstream_url":           snap.UpstreamURL,
-			"listen_addr":            snap.ListenAddr,
-			"updated_at":             snap.UpdatedAt,
-			"extra_tokens_consumed":  0,
+			"overall_verdict":            snap.OverallVerdict,
+			"overall_summary":            snap.OverallSummary,
+			"consecutive_misses":         snap.ConsecutiveMisses,
+			"frontier_turns":             snap.FrontierTurns,
+			"frontier_normal_turns":      snap.FrontierNormalTurns,
+			"frontier_missing_turns":     snap.FrontierMissingTurns,
+			"frontier_unverified_turns":  snap.FrontierUnverifiedTurns,
+			"last_model":                 snap.LastModel,
+			"last_normal_at":             snap.LastNormalAt,
+			"last_missing_at":            snap.LastMissingAt,
+			"mixed_pool_warning":         snap.MixedPoolWarning,
+			"stale":                      snap.Stale,
+			"upstream_url":               snap.UpstreamURL,
+			"listen_addr":                snap.ListenAddr,
+			"updated_at":                 snap.UpdatedAt,
+			"snapshot_source":            source,
+			"extra_upstream_calls":       0,
+			"extra_tokens_consumed":      0,
 		}
 		if n := len(snap.RecentTurns); n > 0 {
 			summary["latest_turn"] = snap.RecentTurns[n-1]
@@ -248,7 +284,7 @@ func (s *Server) handleToolCall(id json.RawMessage, name string, rawArgs json.Ra
 		if limit > observer.MaxRecordedTurns {
 			limit = observer.MaxRecordedTurns
 		}
-		snap := s.loadLatestSnapshot()
+		snap, _ := s.loadLatestSnapshot()
 		turns := snap.RecentTurns
 		if len(turns) > limit {
 			turns = turns[len(turns)-limit:]
@@ -258,26 +294,22 @@ func (s *Server) handleToolCall(id json.RawMessage, name string, rawArgs json.Ra
 			"total_observed_turns":  snap.TotalObservedTurns,
 			"returned_turns":        len(turns),
 			"turns":                 turns,
+			"extra_upstream_calls":  0,
 			"extra_tokens_consumed": 0,
 		})
 
 	case "clear_codex_downgrade_history":
-		var snap observer.StateSnapshot
-		if s.store != nil {
-			snap = s.store.Clear()
-		} else if s.statusURL != "" {
-			clearURL := strings.TrimRight(s.statusURL, "/") + "/clear"
-			client := &http.Client{Timeout: 3 * time.Second}
-			if resp, err := client.Post(clearURL, "application/json", nil); err == nil {
-				_ = json.NewDecoder(resp.Body).Decode(&snap)
-				_ = resp.Body.Close()
-			}
-		}
-		return toolJSONResult(id, map[string]any{
-			"cleared":               true,
+		snap, cleared, errMsg := s.clearHistory()
+		res := map[string]any{
+			"cleared":               cleared,
 			"overall_verdict":       snap.OverallVerdict,
+			"extra_upstream_calls":  0,
 			"extra_tokens_consumed": 0,
-		})
+		}
+		if errMsg != "" {
+			res["error"] = errMsg
+		}
+		return toolJSONResult(id, res)
 
 	default:
 		return rpcResponse{
@@ -288,8 +320,40 @@ func (s *Server) handleToolCall(id json.RawMessage, name string, rawArgs json.Ra
 	}
 }
 
-func (s *Server) loadLatestSnapshot() observer.StateSnapshot {
-	// Prefer live proxy status URL if another process owns the listener.
+func (s *Server) clearHistory() (observer.StateSnapshot, bool, string) {
+	if st := s.getStore(); st != nil {
+		return st.Clear(), true, ""
+	}
+	if s.statusURL != "" {
+		clearURL := strings.TrimRight(s.statusURL, "/") + "/clear"
+		client := &http.Client{Timeout: 3 * time.Second}
+		if resp, err := client.Post(clearURL, "application/json", nil); err == nil {
+			defer resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				var snap observer.StateSnapshot
+				if json.NewDecoder(resp.Body).Decode(&snap) == nil {
+					return snap, true, ""
+				}
+				return observer.StateSnapshot{OverallVerdict: observer.VerdictNoData}, true, ""
+			}
+		}
+	}
+	if s.statePath != "" {
+		st, err := observer.NewStateStore(s.statePath, "", "")
+		if err != nil {
+			return observer.StateSnapshot{OverallVerdict: observer.VerdictNoData}, false, err.Error()
+		}
+		return st.Clear(), true, ""
+	}
+	return observer.StateSnapshot{OverallVerdict: observer.VerdictNoData}, false, "no live proxy or state file available"
+}
+
+func (s *Server) loadLatestSnapshot() (observer.StateSnapshot, string) {
+	// Zero-latency in-process read when this MCP server owns the embedded proxy.
+	if st := s.getStore(); st != nil {
+		return st.Snapshot(), "embedded_proxy"
+	}
+	// Query live proxy status URL when another window or daemon owns the listener.
 	if s.statusURL != "" {
 		client := &http.Client{Timeout: 2 * time.Second}
 		if resp, err := client.Get(strings.TrimRight(s.statusURL, "/") + "/status?format=json"); err == nil {
@@ -297,24 +361,21 @@ func (s *Server) loadLatestSnapshot() observer.StateSnapshot {
 			if resp.StatusCode == http.StatusOK {
 				var snap observer.StateSnapshot
 				if json.NewDecoder(resp.Body).Decode(&snap) == nil {
-					return snap
+					return snap, "shared_proxy"
 				}
 			}
 		}
 	}
 	if s.statePath != "" {
 		if snap, err := observer.LoadSnapshot(s.statePath); err == nil && snap != nil {
-			return *snap
+			return *snap, "disk_snapshot"
 		}
-	}
-	if s.store != nil {
-		return s.store.Snapshot()
 	}
 	return observer.StateSnapshot{
 		OverallVerdict: observer.VerdictNoData,
 		OverallSummary: "尚未观测到任何记录。",
 		RecentTurns:    []observer.TurnRecord{},
-	}
+	}, "empty"
 }
 
 func toolJSONResult(id json.RawMessage, payload any) rpcResponse {

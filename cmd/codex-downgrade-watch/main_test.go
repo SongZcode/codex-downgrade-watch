@@ -1,0 +1,162 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestTOML_QuotedHeadersSingleQuotesCommentsAndProfiles(t *testing.T) {
+	input := strings.TrimSpace(`
+# User comment must survive
+model_provider = 'my-relay' # inline comment
+
+[profiles.work]
+model_provider = "corp-gw"
+
+[model_providers."my-relay"] # prod section
+name = "My Relay"
+base_url = 'https://relay.example.com/api/v1' # keep untouched outside base_url
+wire_api = "responses"
+`) + "\n"
+
+	if got := detectTopLevelString(input, "model_provider"); got != "my-relay" {
+		t.Fatalf("detectTopLevelString single-quoted failed: got %q", got)
+	}
+	if got := detectProviderBaseURL(input, "my-relay"); got != "https://relay.example.com/api/v1" {
+		t.Fatalf("detectProviderBaseURL quoted table + single quotes failed: got %q", got)
+	}
+	profs := detectProfileProviders(input)
+	if len(profs) != 1 || profs[0] != "work -> corp-gw" {
+		t.Fatalf("detectProfileProviders unexpected: %+v", profs)
+	}
+
+	rewritten := rewriteProviderBaseURL(input, "my-relay", "http://127.0.0.1:18765/api/v1")
+	if strings.Count(rewritten, "model_providers.") != 1 {
+		t.Fatalf("must NOT duplicate [model_providers] section!\n%s", rewritten)
+	}
+	if got := detectProviderBaseURL(rewritten, "my-relay"); got != "http://127.0.0.1:18765/api/v1" {
+		t.Fatalf("rewritten base_url mismatch: got %q\n%s", got, rewritten)
+	}
+	if !strings.Contains(rewritten, "# User comment must survive") {
+		t.Fatalf("comments must be preserved:\n%s", rewritten)
+	}
+}
+
+func TestInstallReinstallPortChangeAndUninstall_CustomPathNoLoop(t *testing.T) {
+	home := t.TempDir()
+	cfgPath := filepath.Join(home, "config.toml")
+	origToml := strings.TrimSpace(`
+model_provider = "my-relay"
+model = "gpt-6.3-astra"
+
+[model_providers."my-relay"]
+name = "Custom Relay"
+base_url = "https://relay.example.com/api/v1"
+wire_api = "responses"
+`) + "\n"
+	if err := os.WriteFile(cfgPath, []byte(origToml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. First install on default 18765 -> preserves /api/v1 path!
+	if err := runInstall([]string{"--codex-home", home, "--listen", "127.0.0.1:18765"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg1 := loadWatchConfig(home)
+	if cfg1.UpstreamURL != "https://relay.example.com/api/v1" || cfg1.OriginalBaseURL != "https://relay.example.com/api/v1" {
+		t.Fatalf("unexpected cfg1: %+v", cfg1)
+	}
+	raw1, _ := os.ReadFile(cfgPath)
+	if got := detectProviderBaseURL(string(raw1), "my-relay"); got != "http://127.0.0.1:18765/api/v1" {
+		t.Fatalf("expected /api/v1 path preserved in local URL, got %q", got)
+	}
+
+	// 2. Re-install with a DIFFERENT port 19999 -> must NOT loop back to 18765!
+	if err := runInstall([]string{"--codex-home", home, "--listen", "127.0.0.1:19999"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg2 := loadWatchConfig(home)
+	if cfg2.UpstreamURL != "https://relay.example.com/api/v1" || cfg2.OriginalBaseURL != "https://relay.example.com/api/v1" {
+		t.Fatalf("re-install port change corrupted upstream/original URL (loop bug!): %+v", cfg2)
+	}
+	raw2, _ := os.ReadFile(cfgPath)
+	if got := detectProviderBaseURL(string(raw2), "my-relay"); got != "http://127.0.0.1:19999/api/v1" {
+		t.Fatalf("expected updated local port 19999, got %q", got)
+	}
+
+	// 3. Uninstall restores exact original base_url and removes MCP & skill dir
+	if err := runUninstall([]string{"--codex-home", home}); err != nil {
+		t.Fatal(err)
+	}
+	raw3, _ := os.ReadFile(cfgPath)
+	if got := detectProviderBaseURL(string(raw3), "my-relay"); got != "https://relay.example.com/api/v1" {
+		t.Fatalf("uninstall did not restore original base_url: got %q", got)
+	}
+	if strings.Contains(string(raw3), "codex_downgrade_watch") {
+		t.Fatalf("uninstall left MCP block behind:\n%s", string(raw3))
+	}
+	if _, err := os.Stat(filepath.Join(home, "skills", "check-downgrade")); !os.IsNotExist(err) {
+		t.Fatalf("uninstall should remove installed skill dir")
+	}
+}
+
+func TestInstallPreservesAndRestoresTopLevelOpenAIBaseURL(t *testing.T) {
+	home := t.TempDir()
+	cfgPath := filepath.Join(home, "config.toml")
+	origToml := "openai_base_url = \"https://corp-gw.example.com/openai\"\nmodel = \"gpt-6.3-astra\"\n"
+	if err := os.WriteFile(cfgPath, []byte(origToml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := runInstall([]string{"--codex-home", home}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loadWatchConfig(home)
+	if cfg.UpstreamURL != "https://corp-gw.example.com/openai" || cfg.OriginalOpenAIBaseURL != "https://corp-gw.example.com/openai" {
+		t.Fatalf("failed to preserve custom top-level openai_base_url: %+v", cfg)
+	}
+	raw, _ := os.ReadFile(cfgPath)
+	if got := detectTopLevelString(string(raw), "openai_base_url"); got != "http://127.0.0.1:18765/openai" {
+		t.Fatalf("unexpected local openai_base_url: %q", got)
+	}
+
+	if err := runUninstall([]string{"--codex-home", home}); err != nil {
+		t.Fatal(err)
+	}
+	rawAfter, _ := os.ReadFile(cfgPath)
+	if got := detectTopLevelString(string(rawAfter), "openai_base_url"); got != "https://corp-gw.example.com/openai" {
+		t.Fatalf("uninstall must restore original openai_base_url, got %q", got)
+	}
+}
+
+func TestValidateListenAddr_RejectsRemoteByDefault(t *testing.T) {
+	if err := validateListenAddr("127.0.0.1:18765", false); err != nil {
+		t.Fatalf("loopback should be allowed: %v", err)
+	}
+	if err := validateListenAddr("0.0.0.0:18765", false); err == nil {
+		t.Fatal("expected 0.0.0.0 to be rejected without --allow-remote")
+	}
+	if err := validateListenAddr("0.0.0.0:18765", true); err != nil {
+		t.Fatalf("expected 0.0.0.0 to succeed with --allow-remote: %v", err)
+	}
+}
+
+func TestLocalProxyURLForUpstream(t *testing.T) {
+	cases := []struct {
+		up   string
+		want string
+	}{
+		{"https://chatgpt.com/backend-api/codex", "http://127.0.0.1:18765/backend-api/codex"},
+		{"https://relay.example.com/v1", "http://127.0.0.1:18765/v1"},
+		{"https://relay.example.com/api/v1/", "http://127.0.0.1:18765/api/v1"},
+		{"https://relay.example.com/openai", "http://127.0.0.1:18765/openai"},
+		{"https://relay.example.com", "http://127.0.0.1:18765"},
+	}
+	for _, tc := range cases {
+		if got := localProxyURLForUpstream("127.0.0.1:18765", tc.up); got != tc.want {
+			t.Errorf("localProxyURLForUpstream(%q) = %q, want %q", tc.up, got, tc.want)
+		}
+	}
+}
