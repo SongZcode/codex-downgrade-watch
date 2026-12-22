@@ -70,8 +70,8 @@ func TestMCPServer_ZeroCostStatusToolsAndNegotiation(t *testing.T) {
 		t.Fatalf("expected negotiated protocolVersion, got: %s", lines[0])
 	}
 
-	// Verify resources/list and prompts/list succeeded without error
-	if !strings.Contains(lines[2], `"resources":[]`) || !strings.Contains(lines[3], `"prompts":[]`) {
+	// Verify resources/list advertises our MCP App UI resource, and prompts/list succeeds
+	if !strings.Contains(lines[2], AppResourceURI) || !strings.Contains(lines[2], AppMIMEType) || !strings.Contains(lines[3], `"prompts":[]`) {
 		t.Fatalf("unexpected resources/prompts responses:\n%s\n%s", lines[2], lines[3])
 	}
 
@@ -96,6 +96,44 @@ func TestMCPServer_ZeroCostStatusToolsAndNegotiation(t *testing.T) {
 	// Verify clear_codex_downgrade_history cleared store
 	if got := store.Snapshot().OverallVerdict; got != observer.VerdictNoData {
 		t.Fatalf("expected no_data after clear, got %s", got)
+	}
+}
+
+func TestMCPServer_MCPAppResourceReadAndStructuredContent(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "app_state.json")
+	store, _ := observer.NewStateStore(statePath, "127.0.0.1:18765", "https://chatgpt.com/backend-api/codex")
+	store.Record(observer.TurnRecord{
+		Transport:              "websocket",
+		Upstream:               "chatgpt.com",
+		RequestedModel:         "gpt-6.3-astra",
+		MetadataObserved:       true,
+		CodexHeadersObserved:   true,
+		SafetyBufferingEnabled: true,
+	})
+
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"resources/read","params":{"uri":"ui://codex-downgrade-watch/status.html"}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"check_codex_downgrade_status","arguments":{}}}`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	srv := NewServer(statePath, "http://127.0.0.1:18765/__downgrade_watch", store, strings.NewReader(input), &out)
+	if err := srv.Serve(); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 responses, got %d", len(lines))
+	}
+	if !strings.Contains(lines[0], AppResourceURI) {
+		t.Fatalf("tools/list missing UI resourceUri metadata: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], AppMIMEType) || !strings.Contains(lines[1], "ui/initialize") {
+		t.Fatalf("resources/read missing MCP App HTML: %s", lines[1])
+	}
+	if !strings.Contains(lines[2], `"structuredContent"`) || !strings.Contains(lines[2], `"overall_verdict":"normal"`) {
+		t.Fatalf("tools/call missing structuredContent for MCP App: %s", lines[2])
 	}
 }
 

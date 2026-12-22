@@ -30,7 +30,7 @@ description: 当用户问“我降智了吗”“有没有被切到小模型”�
 通过 MCP 工具 ` + "`codex_downgrade_watch`" + ` 直接读取本地检测结果，不发任何额外测试请求。
 
 ## 回复原则（务必极简、说人话！）
-1. 调用 ` + "`check_codex_downgrade_status`" + `（若用户明确要求复测是否恢复，先调用 ` + "`start_codex_recovery_retest`" + ` 并提示用户再发一句对话）。
+1. 若用户说“打开可视化界面 / 独立窗口 / 面板”，调用 ` + "`open_codex_downgrade_dashboard`" + ` 弹出独立桌面小窗；若用户问是否降智，调用 ` + "`check_codex_downgrade_status`" + `（Codex 会同时渲染内嵌可视化卡片）；若用户要求复测是否恢复，调用 ` + "`start_codex_recovery_retest`" + `。
 2. **只用 2~3 句大白话直接回答两件事**：
    - **现在降智了没有**：正常 / 疑似降智（再聊 1 句确认）/ 已确认降智 / 中转站不支持检测 / 暂无记录。
    - **持续与恢复情况**：如果降智过，告诉用户持续了多久、有没有恢复（有 ` + "`recovered_at`" + ` 就直接报喜）；如果 ` + "`mixed_pool_warning`" + ` 非空，顺手提醒一句“中转号池里可能混有降智号”。
@@ -139,6 +139,7 @@ func writePluginBundle(rootDir, absBin, absHome string) error {
 			"defaultPrompt": []string{
 				"我降智了吗？",
 				"帮我复测一下有没有恢复",
+				"打开独立可视化窗口",
 			},
 			"screenshots": []string{},
 		},

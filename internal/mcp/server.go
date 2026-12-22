@@ -14,7 +14,7 @@ import (
 	"codex-downgrade-watch/internal/observer"
 )
 
-const ServerVersion = "1.2.1"
+const ServerVersion = "1.3.0"
 
 // Server implements a minimal zero-runtime-dependency MCP stdio server
 // (supporting both NDJSON and Content-Length framing for full Codex CLI / Desktop compatibility).
@@ -171,7 +171,8 @@ func (s *Server) dispatch(req *rpcRequest) rpcResponse {
 			Result: map[string]any{
 				"protocolVersion": protoVer,
 				"capabilities": map[string]any{
-					"tools": map[string]any{},
+					"tools":     map[string]any{},
+					"resources": map[string]any{},
 				},
 				"serverInfo": map[string]any{
 					"name":    "codex-downgrade-watch",
@@ -182,10 +183,62 @@ func (s *Server) dispatch(req *rpcRequest) rpcResponse {
 	case "ping":
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
 	case "resources/list":
-		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"resources": []any{}}}
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"resources": []map[string]any{
+					{
+						"uri":         AppResourceURI,
+						"name":        "Codex 降智检测可视化面板",
+						"description": "实时展示当前是否降智、持续天数、恢复喜报以及一键复测/独立窗口按钮",
+						"mimeType":    AppMIMEType,
+						"_meta": map[string]any{
+							"ui": map[string]any{
+								"prefersBorder": false,
+							},
+						},
+					},
+				},
+			},
+		}
+	case "resources/read":
+		var params struct {
+			URI string `json:"uri"`
+		}
+		if err := json.Unmarshal(req.Params, &params); err != nil || strings.TrimSpace(params.URI) == "" {
+			return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32602, Message: "invalid params: uri required"}}
+		}
+		if strings.TrimSpace(params.URI) != AppResourceURI {
+			return rpcResponse{JSONRPC: "2.0", ID: req.ID, Error: &rpcError{Code: -32002, Message: "resource not found: " + params.URI}}
+		}
+		snap, _ := s.loadLatestSnapshot()
+		htmlDoc := RenderMCPAppHTML(snap, s.dashboardURL())
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"contents": []map[string]any{
+					{
+						"uri":      AppResourceURI,
+						"mimeType": AppMIMEType,
+						"text":     htmlDoc,
+						"_meta": map[string]any{
+							"ui": map[string]any{
+								"prefersBorder": false,
+							},
+						},
+					},
+				},
+			},
+		}
 	case "prompts/list":
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"prompts": []any{}}}
 	case "tools/list":
+		uiMeta := map[string]any{
+			"ui":             map[string]any{"resourceUri": AppResourceURI},
+			"ui/resourceUri": AppResourceURI,
+		}
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -193,14 +246,27 @@ func (s *Server) dispatch(req *rpcRequest) rpcResponse {
 				"tools": []map[string]any{
 					{
 						"name":        "check_codex_downgrade_status",
-						"description": "零额外探测请求检查 Codex 当前是否被静默降智路由到小模型（读取本地透明旁路监听器被动采集的 x-codex-safety-buffering-enabled 响应头 / WS codex.response.metadata 帧）。",
+						"title":       "检查 Codex 降智状态",
+						"description": "零额外探测请求检查 Codex 当前是否被静默降智路由到小模型，并在对话中渲染可视化状态卡片。",
 						"inputSchema": map[string]any{
 							"type":       "object",
 							"properties": map[string]any{},
 						},
+						"_meta": uiMeta,
+					},
+					{
+						"name":        "open_codex_downgrade_dashboard",
+						"title":       "打开独立可视化检测窗口",
+						"description": "在桌面上弹出一个干净的独立可视化看板小窗（每 5 秒自动刷新，无需切终端或记网址），同时返回最新状态。",
+						"inputSchema": map[string]any{
+							"type":       "object",
+							"properties": map[string]any{},
+						},
+						"_meta": uiMeta,
 					},
 					{
 						"name":        "get_codex_recent_turns",
+						"title":       "查看最近检测明细",
 						"description": "查看最近 N 轮被动观测到的 Codex 对话元数据（模型、协议、x-codex-safety-buffering-enabled、faster-model、reasoning_tokens、判定结果），不发起任何上游调用。",
 						"inputSchema": map[string]any{
 							"type": "object",
@@ -215,14 +281,17 @@ func (s *Server) dispatch(req *rpcRequest) rpcResponse {
 					},
 					{
 						"name":        "start_codex_recovery_retest",
+						"title":       "复测是否恢复",
 						"description": "进入“复测是否恢复”模式（保留首次降智时间以计算持续天数，清空旧对话噪音，等待用户下一句正常对话自动判断是否已恢复）。",
 						"inputSchema": map[string]any{
 							"type":       "object",
 							"properties": map[string]any{},
 						},
+						"_meta": uiMeta,
 					},
 					{
 						"name":        "clear_codex_downgrade_history",
+						"title":       "换号清空记录",
 						"description": "清空本地被动观测记录（切换账号或更换中转站后用于重新开始观测）。",
 						"inputSchema": map[string]any{
 							"type":       "object",
@@ -282,7 +351,36 @@ func (s *Server) handleToolCall(id json.RawMessage, name string, rawArgs json.Ra
 		if n := len(snap.RecentTurns); n > 0 {
 			summary["latest_turn"] = snap.RecentTurns[n-1]
 		}
-		return toolJSONResult(id, summary)
+		summary["dashboard_url"] = s.dashboardURL()
+		return toolStructuredResult(id, summary, snap)
+
+	case "open_codex_downgrade_dashboard":
+		snap, source := s.loadLatestSnapshot()
+		dashURL := s.dashboardURL()
+		opened := false
+		var openErr string
+		if dashURL != "" {
+			if err := OpenDashboardWindow(dashURL); err != nil {
+				openErr = err.Error()
+			} else {
+				opened = true
+			}
+		} else {
+			openErr = "local dashboard URL unavailable"
+		}
+		payload := map[string]any{
+			"opened":                opened,
+			"dashboard_url":         dashURL,
+			"overall_verdict":       snap.OverallVerdict,
+			"overall_summary":       snap.OverallSummary,
+			"snapshot_source":       source,
+			"extra_upstream_calls":  0,
+			"extra_tokens_consumed": 0,
+		}
+		if openErr != "" {
+			payload["error"] = openErr
+		}
+		return toolStructuredResult(id, payload, snap)
 
 	case "get_codex_recent_turns":
 		limit := 10
@@ -323,7 +421,7 @@ func (s *Server) handleToolCall(id json.RawMessage, name string, rawArgs json.Ra
 		if errMsg != "" {
 			res["error"] = errMsg
 		}
-		return toolJSONResult(id, res)
+		return toolStructuredResult(id, res, snap)
 
 	case "clear_codex_downgrade_history":
 		snap, cleared, errMsg := s.clearHistory()
@@ -336,7 +434,7 @@ func (s *Server) handleToolCall(id json.RawMessage, name string, rawArgs json.Ra
 		if errMsg != "" {
 			res["error"] = errMsg
 		}
-		return toolJSONResult(id, res)
+		return toolStructuredResult(id, res, snap)
 
 	default:
 		return rpcResponse{
@@ -433,6 +531,13 @@ func (s *Server) loadLatestSnapshot() (observer.StateSnapshot, string) {
 	}, "empty"
 }
 
+func (s *Server) dashboardURL() string {
+	if s.statusURL == "" {
+		return ""
+	}
+	return strings.TrimRight(s.statusURL, "/") + "/status"
+}
+
 func toolJSONResult(id json.RawMessage, payload any) rpcResponse {
 	raw, _ := json.MarshalIndent(payload, "", "  ")
 	return rpcResponse{
@@ -445,6 +550,23 @@ func toolJSONResult(id json.RawMessage, payload any) rpcResponse {
 					"text": string(raw),
 				},
 			},
+		},
+	}
+}
+
+func toolStructuredResult(id json.RawMessage, payload any, structured any) rpcResponse {
+	raw, _ := json.MarshalIndent(payload, "", "  ")
+	return rpcResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Result: map[string]any{
+			"content": []map[string]any{
+				{
+					"type": "text",
+					"text": string(raw),
+				},
+			},
+			"structuredContent": structured,
 		},
 	}
 }

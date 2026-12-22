@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	appVersion        = "1.2.1"
+	appVersion        = "1.3.0"
 	defaultListenAddr = "127.0.0.1:18765"
 	officialUpstream  = "https://chatgpt.com/backend-api/codex"
 	openAIAPIUpstream = "https://api.openai.com/v1"
@@ -107,6 +107,13 @@ func saveWatchConfig(codexHome string, cfg watchConfig) error {
 
 func main() {
 	if len(os.Args) < 2 {
+		// Double-clicking the binary after install opens the standalone visual dashboard directly.
+		home := defaultCodexHome()
+		if _, err := os.Stat(filepath.Join(watchDir(home), "config.json")); err == nil {
+			if uiErr := runUI(nil); uiErr == nil {
+				return
+			}
+		}
 		printUsage()
 		os.Exit(1)
 	}
@@ -114,6 +121,8 @@ func main() {
 	args := os.Args[2:]
 	var err error
 	switch sub {
+	case "ui", "open", "dashboard":
+		err = runUI(args)
 	case "proxy":
 		err = runProxy(args)
 	case "daemon":
@@ -151,6 +160,7 @@ func printUsage() {
 	fmt.Fprintf(os.Stderr, `codex-downgrade-watch v%s — 零额外消耗 Codex 降智被动检测插件
 
 用法:
+  codex-downgrade-watch ui        [--codex-home ~/.codex]  # 打开独立可视化检测小窗
   codex-downgrade-watch proxy     [--codex-home ~/.codex] [--listen 127.0.0.1:18765] [--upstream official|https://...] [--state path] [--allow-remote]
   codex-downgrade-watch daemon    <start|stop|status> [--codex-home ~/.codex]
   codex-downgrade-watch mcp       [--codex-home ~/.codex] [--no-auto-proxy]
@@ -557,6 +567,25 @@ func runStatus(args []string) error {
 		}
 		fmt.Printf("  %-12s  %-16s  %s\n", formatLocalTime(t.Timestamp), m, badge)
 	}
+	return nil
+}
+
+func runUI(args []string) error {
+	fs := flag.NewFlagSet("ui", flag.ExitOnError)
+	codexHome := fs.String("codex-home", defaultCodexHome(), "Codex home directory")
+	_ = fs.Parse(args)
+
+	cfg := loadWatchConfig(*codexHome)
+	if !proxyAlreadyAlive(cfg.ListenAddr) {
+		if err := startDaemon(*codexHome); err != nil {
+			return fmt.Errorf("本地监听代理未启动且自动拉起失败: %w", err)
+		}
+	}
+	dashURL := "http://" + cfg.ListenAddr + observer.ControlPrefix + "status"
+	if err := mcp.OpenDashboardWindow(dashURL); err != nil {
+		return fmt.Errorf("打开可视化窗口失败（可手动访问 %s）: %w", dashURL, err)
+	}
+	fmt.Printf("已打开可视化检测窗口: %s\n", dashURL)
 	return nil
 }
 

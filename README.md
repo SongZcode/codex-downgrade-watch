@@ -41,16 +41,19 @@ go build -trimpath -ldflags "-s -w" -o codex-downgrade-watch ./cmd/codex-downgra
 
 安装完成后重启 Codex，正常跟 Codex 聊一句话即可开始自动检测。
 
-### 3. 三种查看方式
+### 3. 三种可视化查看方式
 
-1. **网页看板（推荐，绝对 0 Token，每 5 秒自动更新）**：浏览器打开 `http://127.0.0.1:18765/__downgrade_watch/status`
-2. **命令行（绝对 0 Token）**：
+1. **在 Codex 对话内直接出可视化卡片（MCP App，推荐）**：
+   - 在 Codex 的 **插件 → Codex 降智检测** 里直接点 **`我降智了吗？`** 或 **`帮我复测一下有没有恢复`**，对话中会直接渲染交互式绿/红状态卡片（带“复测是否恢复 / 刷新 / 独立窗口 / 换号清空”按钮，自动适配深浅色主题）。
+2. **独立桌面小窗口（绝对 0 Token，无浏览器标签栏，每 5 秒自动刷新）**：
+   - 直接**双击 `codex-downgrade-watch.exe`**、或在终端运行 `codex-downgrade-watch ui`、或在 Codex 插件页点 **`打开独立可视化窗口`**；也可在浏览器直接访问 `http://127.0.0.1:18765/__downgrade_watch/status`。
+3. **命令行（绝对 0 Token）**：
    ```bash
    codex-downgrade-watch status            # 极简人话结果
    codex-downgrade-watch retest            # 几天后复测是否恢复
+   codex-downgrade-watch ui                # 弹出独立桌面可视化窗口
    codex-downgrade-watch status --verbose  # 开发者查看完整响应头/协议/Token 详情
    ```
-3. **在 Codex 对话里直接问**：问一句“我降智了吗”或“我的号恢复了吗”，内置技能会直接读取本地状态并用大白话回答（不发任何额外测试请求）。
 
 ### 4. 一键卸载还原
 
