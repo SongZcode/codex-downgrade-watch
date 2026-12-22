@@ -80,9 +80,8 @@ func assertMonotonicSSE(t *testing.T, rawSSE string) []string {
 	return deltas
 }
 
-func TestInlineAlert_HTTPFullLifecycle_DowngradeDeferSpamThrottleAndRecover(t *testing.T) {
+func TestInlineAlert_HTTPFullLifecycle_SkipToolsThrottleAndRecover(t *testing.T) {
 	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
-	now := t0
 
 	var emitSafety atomic.Bool
 	var toolOnly atomic.Bool
@@ -93,6 +92,7 @@ func TestInlineAlert_HTTPFullLifecycle_DowngradeDeferSpamThrottleAndRecover(t *t
 			w.Header().Set(HeaderSafetyBufferingEnabled, "true")
 			w.Header().Set(HeaderSafetyBufferingFasterModel, "gpt-6-luna")
 		}
+		w.Header().Set("X-Codex-Turn-State", "present")
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, buildSampleSSETurn("Hello world", toolOnly.Load()))
@@ -100,7 +100,7 @@ func TestInlineAlert_HTTPFullLifecycle_DowngradeDeferSpamThrottleAndRecover(t *t
 	defer upstream.Close()
 
 	store, _ := NewStateStore(filepath.Join(t.TempDir(), "inline_http.json"), "127.0.0.1:0", upstream.URL+"/v1")
-	store.nowFn = func() time.Time { return now }
+	advance := useTestClock(store, t0)
 	proxy, _ := NewProxy(upstream.URL+"/v1", store)
 	front := httptest.NewServer(proxy)
 	defer front.Close()
@@ -123,61 +123,58 @@ func TestInlineAlert_HTTPFullLifecycle_DowngradeDeferSpamThrottleAndRecover(t *t
 
 	// 2. Downgrade miss #1 (suspect) -> silent (no premature alarm)
 	emitSafety.Store(false)
-	now = now.Add(time.Minute)
+	advance(time.Minute)
 	rawMiss1 := call()
-	if strings.Contains(rawMiss1, "降智警报") {
+	if strings.Contains(rawMiss1, "信号提醒") {
 		t.Fatalf("1st miss should not alarm yet: %s", rawMiss1)
 	}
 
-	// 3. Downgrade miss #2 on a TOOL-CALL-ONLY step -> must NOT inject into tool turn!
+	// 3. A tool step must not count as a second miss or receive an alert.
 	toolOnly.Store(true)
-	now = now.Add(time.Minute)
+	advance(time.Minute)
 	rawTool := call()
-	if strings.Contains(rawTool, "降智警报") {
+	if strings.Contains(rawTool, "信号提醒") || store.Snapshot().ConsecutiveMisses != 1 {
 		t.Fatalf("must not inject alert into tool-call-only turn: %s", rawTool)
 	}
 
 	// 4. Final text reply right after tool call -> STILL alerts because LastAlertedAt was not marked yet!
 	toolOnly.Store(false)
-	now = now.Add(time.Minute)
+	advance(time.Minute)
 	rawAlert := call()
 	deltas := assertMonotonicSSE(t, rawAlert)
 	joined := strings.Join(deltas, "")
-	if !strings.Contains(joined, "Hello world") || !strings.Contains(joined, "【降智警报】") {
+	if !strings.Contains(joined, "Hello world") || !strings.Contains(joined, "【信号提醒】") {
 		t.Fatalf("expected inline downgrade alert appended to final text, got deltas=%q", joined)
 	}
 	if !strings.Contains(rawAlert, "response.completed") {
 		t.Fatalf("missing response.completed")
 	}
 
-	// 5. Next downgraded reply 5 minutes later -> shows compact 1-line red footer tag (never silently misleads user)!
-	now = now.Add(5 * time.Minute)
-	rawSubseq := call()
-	deltasSubseq := assertMonotonicSSE(t, rawSubseq)
-	subseqText := strings.Join(deltasSubseq, "")
-	if !strings.Contains(subseqText, "仍处于降智状态") || !strings.Contains(subseqText, "6 分钟") {
-		t.Fatalf("expected compact 1-line downgraded footer tag on subsequent turn, got %q", subseqText)
+	// Repeated misses do not spam replies.
+	advance(5 * time.Minute)
+	if got := strings.Join(assertMonotonicSSE(t, call()), ""); got != "Hello world" {
+		t.Fatalf("extra alert on later turn: %q", got)
 	}
 
-	// 6. 3 days later, STILL downgraded -> compact 1-line tag shows 3-day duration!
-	now = now.Add(72 * time.Hour)
-	rawStill := call()
-	deltasStill := assertMonotonicSSE(t, rawStill)
-	if !strings.Contains(strings.Join(deltasStill, ""), "仍处于降智状态") || !strings.Contains(strings.Join(deltasStill, ""), "3 天") {
-		t.Fatalf("expected 3-day still-downgraded tag, got %q", strings.Join(deltasStill, ""))
+	// After expiry we need two fresh observations.
+	advance(72 * time.Hour)
+	if got := strings.Join(assertMonotonicSSE(t, call()), ""); got != "Hello world" || store.Snapshot().ConsecutiveMisses != 1 {
+		t.Fatalf("stale evidence used: %q", got)
+	}
+	if !strings.Contains(call(), "【信号提醒】") {
+		t.Fatal("missing alert in the new window")
 	}
 
-	// 7. 1 hour later, account RECOVERS -> injects celebration alert once!
 	emitSafety.Store(true)
-	now = now.Add(time.Hour)
+	advance(time.Hour)
 	rawRecover := call()
 	deltasRec := assertMonotonicSSE(t, rawRecover)
-	if !strings.Contains(strings.Join(deltasRec, ""), "【已恢复正常】") {
+	if !strings.Contains(strings.Join(deltasRec, ""), "【信号恢复】") {
 		t.Fatalf("expected recovery celebration alert, got %q", strings.Join(deltasRec, ""))
 	}
 
 	// 8. Subsequent normal turn -> back to 100% silent invisible mode!
-	now = now.Add(time.Minute)
+	advance(time.Minute)
 	rawQuiet := call()
 	if strings.Contains(rawQuiet, "恢复") || strings.Contains(rawQuiet, "降智") {
 		t.Fatalf("expected silent mode after recovery, got %s", rawQuiet)
@@ -253,13 +250,13 @@ func TestInlineAlert_WebSocketMonotonicSeqAndOneShotSimulation(t *testing.T) {
 
 	// Turn 0: helper model codex-auto-review must NOT consume the simulation!
 	d0, c0 := readTurn("codex-auto-review")
-	if strings.Contains(strings.Join(d0, ""), "降智警报") || c0 != "OK" {
+	if strings.Contains(strings.Join(d0, ""), "信号提醒") || c0 != "OK" {
 		t.Fatalf("helper model should not steal simulation: d0=%v c0=%q", d0, c0)
 	}
 
 	// Turn 1: real frontier model consumes one-shot simulation with monotonic sequence numbers!
 	d1, c1 := readTurn("gpt-6.3-astra")
-	if !strings.Contains(strings.Join(d1, ""), "【降智警报·演练】") || !strings.Contains(c1, "【降智警报·演练】") {
+	if !strings.Contains(strings.Join(d1, ""), "【信号提醒·演练】") || !strings.Contains(c1, "【信号提醒·演练】") {
 		t.Fatalf("expected simulated alert on frontier WS turn: d1=%v c1=%q", d1, c1)
 	}
 

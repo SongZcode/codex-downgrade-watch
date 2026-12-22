@@ -44,7 +44,7 @@ try {
         throw "安装程序返回错误码 $LASTEXITCODE"
     }
     Write-Host ""
-    Write-Host "✅ 安装完成！请重启 Codex，发第一句话后即可收到「已生效」确认提示。" -ForegroundColor Green
+    Write-Host "✅ 安装完成！重启 Codex 后可在看板查看新对话的信号。" -ForegroundColor Green
     Write-Host "   随时运行 codex-downgrade-watch ui 打开状态看板，或 codex-downgrade-watch doctor 自检。" -ForegroundColor DarkGray
 } finally {
     Remove-Item -Recurse -Force -Path $TmpDir -ErrorAction SilentlyContinue

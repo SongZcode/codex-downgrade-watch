@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -45,8 +46,7 @@ func newTurnAlertInjector(kind AlertKind, text string) *turnAlertInjector {
 }
 
 // MarkCommentary records a message item whose phase is "commentary" (intermediate
-// narration before a tool call) so repeated AlertStillDown tags wait for the
-// final answer instead of spamming every step of a multi-tool coding loop.
+// narration before a tool call) so only final answers receive notices.
 func (inj *turnAlertInjector) MarkCommentary(itemID string, outIdx int) {
 	if inj == nil {
 		return
@@ -94,7 +94,7 @@ func (inj *turnAlertInjector) ProcessEvent(payload []byte) (extraFrames [][]byte
 
 	switch et {
 	case "response.output_item.added":
-		if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(payload, "item.phase").String()), "commentary") {
+		if gjson.GetBytes(payload, "item.phase").String() == "commentary" {
 			itemID := strings.TrimSpace(gjson.GetBytes(payload, "item.id").String())
 			outIdx := -1
 			if oi := gjson.GetBytes(payload, "output_index"); oi.Exists() {
@@ -112,20 +112,20 @@ func (inj *turnAlertInjector) ProcessEvent(payload []byte) (extraFrames [][]byte
 			return nil, inj.bumpSeqOnly(payload)
 		}
 		var obj map[string]any
-		if err := json.Unmarshal(payload, &obj); err != nil {
+		if err := decodeEvent(payload, &obj); err != nil {
 			return nil, payload
 		}
 		itemID, _ := obj["item_id"].(string)
 		outIdx := jsonInt(obj["output_index"])
 		contIdx := jsonInt(obj["content_index"])
 
-		// Skip repeating the compact red footer on intermediate "commentary"
-		// narration bubbles during multi-step tool loops (initial 🚨 alarm still
-		// fires immediately so the user can abort right away!).
-		if inj.kind == AlertStillDown && inj.isCommentary(itemID, outIdx) {
-			return nil, inj.bumpSeqOnly(payload)
+		// Never append prose to commentary, JSON, or a structured result.
+		if inj.isCommentary(itemID, outIdx) {
+			return nil, payload
 		}
-
+		if !canAppendNotice(payload) {
+			return nil, payload
+		}
 		deltaObj := map[string]any{
 			"type":          "response.output_text.delta",
 			"item_id":       itemID,
@@ -159,7 +159,7 @@ func (inj *turnAlertInjector) ProcessEvent(payload []byte) (extraFrames [][]byte
 			return nil, payload
 		}
 		var obj map[string]any
-		if err := json.Unmarshal(payload, &obj); err != nil {
+		if err := decodeEvent(payload, &obj); err != nil {
 			return nil, payload
 		}
 		bumpSeqInMap(obj, inj.seqOffset)
@@ -183,7 +183,7 @@ func (inj *turnAlertInjector) ProcessEvent(payload []byte) (extraFrames [][]byte
 			return nil, payload
 		}
 		var obj map[string]any
-		if err := json.Unmarshal(payload, &obj); err != nil {
+		if err := decodeEvent(payload, &obj); err != nil {
 			return nil, payload
 		}
 		bumpSeqInMap(obj, inj.seqOffset)
@@ -203,7 +203,7 @@ func (inj *turnAlertInjector) ProcessEvent(payload []byte) (extraFrames [][]byte
 			return nil, payload
 		}
 		var obj map[string]any
-		if err := json.Unmarshal(payload, &obj); err != nil {
+		if err := decodeEvent(payload, &obj); err != nil {
 			return nil, payload
 		}
 		bumpSeqInMap(obj, inj.seqOffset)
@@ -229,7 +229,7 @@ func (inj *turnAlertInjector) bumpSeqOnly(payload []byte) []byte {
 		return payload
 	}
 	var obj map[string]any
-	if err := json.Unmarshal(payload, &obj); err != nil {
+	if err := decodeEvent(payload, &obj); err != nil {
 		return payload
 	}
 	bumpSeqInMap(obj, inj.seqOffset)
@@ -249,8 +249,17 @@ func bumpSeqInMap(obj map[string]any, offset int) {
 	}
 }
 
+func decodeEvent(payload []byte, obj *map[string]any) error {
+	dec := json.NewDecoder(bytes.NewReader(payload))
+	dec.UseNumber()
+	return dec.Decode(obj)
+}
+
 func jsonInt(v any) int {
 	switch n := v.(type) {
+	case json.Number:
+		value, _ := n.Int64()
+		return int(value)
 	case float64:
 		return int(n)
 	case int:
@@ -360,106 +369,133 @@ func openDecompressedReader(r io.Reader, contentEncoding string) (io.Reader, fun
 		fr := flate.NewReader(io.MultiReader(bytes.NewReader(head[:n]), r))
 		return fr, func() { _ = fr.Close() }, nil
 	default:
-		return r, func() {}, nil
+		return nil, func() {}, fmt.Errorf("unsupported content encoding %q", enc)
 	}
 }
 
-// streamHTTPAlertSSE streams an SSE response event-by-event while injecting an
-// inline alert right before response.output_text.done (preserving event:/data:
-// pairing and flushing every event immediately).
-func streamHTTPAlertSSE(w http.ResponseWriter, src io.Reader, sniffer *sseLineSniffer, inj *turnAlertInjector) error {
-	flusher, canFlush := w.(http.Flusher)
-	br := bufio.NewReaderSize(src, 64*1024)
-	var eventLines [][]byte
+// Hold only the closing events after the last text delta. The terminal event
+// may still report a tool call, a failure or a previously absent header.
+// Pass oversized tails through without a notice. Never hold token deltas.
+type replyEvent struct {
+	raw, data []byte // same slice on WebSocket, original block and JSON on SSE
+}
 
-	flushBlock := func() error {
-		if len(eventLines) == 0 {
-			return nil
-		}
-		var dataLines [][]byte
-		var otherLines [][]byte
-		for _, ln := range eventLines {
-			trimmed := bytes.TrimRight(ln, "\r\n")
-			if bytes.HasPrefix(trimmed, []byte("data:")) {
-				payload := bytes.TrimSpace(trimmed[len("data:"):])
-				dataLines = append(dataLines, payload)
-			} else {
-				otherLines = append(otherLines, ln)
-			}
-		}
-		eventLines = eventLines[:0]
+type replyTail struct {
+	pending []replyEvent
+	size    int
+}
 
-		if len(dataLines) == 0 {
-			for _, ln := range otherLines {
-				if _, err := w.Write(ln); err != nil {
-					return err
-				}
-			}
-			_, err := w.Write([]byte("\n"))
-			if err == nil && canFlush {
-				flusher.Flush()
-			}
-			return err
-		}
-
-		joinedPayload := bytes.Join(dataLines, []byte("\n"))
-		extraFrames, outPayload := inj.ProcessEvent(joinedPayload)
-		for _, ef := range extraFrames {
-			if _, err := w.Write([]byte("event: response.output_text.delta\ndata: ")); err != nil {
-				return err
-			}
-			if _, err := w.Write(ef); err != nil {
-				return err
-			}
-			if _, err := w.Write([]byte("\n\n")); err != nil {
-				return err
-			}
-		}
-		for _, ln := range otherLines {
-			if _, err := w.Write(ln); err != nil {
-				return err
-			}
-		}
-		if _, err := w.Write([]byte("data: ")); err != nil {
-			return err
-		}
-		if _, err := w.Write(outPayload); err != nil {
-			return err
-		}
-		if _, err := w.Write([]byte("\n\n")); err != nil {
-			return err
-		}
-		if canFlush {
-			flusher.Flush()
-		}
-		return nil
+func canAppendNotice(data []byte) bool {
+	text := gjson.GetBytes(data, "text")
+	if text.Type != gjson.String {
+		return false
 	}
+	v := strings.TrimSpace(text.String())
+	return v != "" && !json.Valid([]byte(v)) && !strings.HasPrefix(v, "\x60\x60\x60") && !strings.HasPrefix(v, "~~~")
+}
 
-	for {
-		line, readErr := br.ReadBytes('\n')
-		if len(line) > 0 {
-			if sniffer != nil {
-				_, _ = sniffer.Write(line)
-			}
-			trimmed := bytes.TrimRight(line, "\r\n")
-			if len(trimmed) == 0 {
-				if err := flushBlock(); err != nil {
+func (t *replyTail) release() []replyEvent {
+	out := t.pending
+	*t = replyTail{}
+	return out
+}
+
+func (t *replyTail) push(event replyEvent, typ string, allow bool) []replyEvent {
+	if !allow || typ == "response.output_text.delta" || typ == "response.output_item.added" ||
+		len(t.pending) >= 32 || t.size+len(event.raw) > maxSSELineBytes {
+		return append(t.release(), event)
+	}
+	if len(t.pending) == 0 && (typ != "response.output_text.done" || !canAppendNotice(event.data)) {
+		return []replyEvent{event}
+	}
+	t.pending = append(t.pending, event)
+	t.size += len(event.raw)
+	return nil
+}
+
+// Original SSE blocks (including id, comments and CRLF) are forwarded verbatim
+// unless we actually patch a JSON data field.
+func emitSSE(w http.ResponseWriter, events []replyEvent, inj *turnAlertInjector) error {
+	for _, ev := range events {
+		raw := ev.raw
+		if inj != nil && len(ev.data) > 0 {
+			extra, out := inj.ProcessEvent(ev.data)
+			for _, ef := range extra {
+				if _, err := w.Write(append(append([]byte("event: response.output_text.delta\ndata: "), ef...), '\n', '\n')); err != nil {
 					return err
 				}
-			} else {
-				cp := make([]byte, len(line))
-				copy(cp, line)
-				eventLines = append(eventLines, cp)
+			}
+			if !bytes.Equal(ev.data, out) {
+				raw = bytes.Replace(raw, ev.data, out, 1)
 			}
 		}
-		if readErr != nil {
-			if len(eventLines) > 0 {
-				_ = flushBlock()
+		if _, err := w.Write(raw); err != nil {
+			return err
+		}
+	}
+	if f, ok := w.(http.Flusher); ok && len(events) > 0 {
+		f.Flush()
+	}
+	return nil
+}
+
+func streamHTTPAlertSSE(w http.ResponseWriter, src io.Reader, sniffer *sseLineSniffer, store *StateStore) error {
+	br := bufio.NewReaderSize(src, 64*1024)
+	var tail replyTail
+	var block, data []byte
+	var multiple, committed, passthrough bool
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(line) > 0 {
+			_, _ = sniffer.Write(line)
+			part := bytes.TrimRight(line, "\r\n")
+			block = append(block, line...)
+			if bytes.HasPrefix(part, []byte("data:")) {
+				if data != nil {
+					multiple = true
+				}
+				data = bytes.TrimSpace(part[len("data:"):])
 			}
-			if readErr == io.EOF {
+			if len(block) > maxSSELineBytes {
+				passthrough = true
+			}
+			if len(part) == 0 || passthrough {
+				result := &sniffer.res
+				typ := gjson.GetBytes(data, "type").String()
+				allowed := !result.ToolStep && !result.Failed && !multiple && !committed && !passthrough
+				out := tail.push(replyEvent{block, data}, typ, allowed)
+				var inj *turnAlertInjector
+				if result.TerminalSeen && !committed {
+					committed = true
+					if !result.Failed && !result.ToolStep {
+						rec := result.Record
+						rec.OutputTokens, rec.ReasoningTokens = result.OutputTokens, result.ReasoningTokens
+						inj = store.finishReply(rec, len(tail.pending) > 0)
+					}
+					out = append(out, tail.release()...)
+				}
+				if e := emitSSE(w, out, inj); e != nil {
+					return e
+				}
+				block, data, multiple = nil, nil, false
+				if len(part) == 0 {
+					passthrough = false
+				}
+			}
+		}
+		if err != nil {
+			// Incomplete blocks are not committed as a successful response.
+			left := tail.release()
+			if len(block) > 0 {
+				left = append(left, replyEvent{raw: block})
+			}
+			if e := emitSSE(w, left, nil); e != nil {
+				return e
+			}
+			if err == io.EOF {
 				return nil
 			}
-			return readErr
+			return err
 		}
 	}
 }

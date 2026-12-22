@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -66,4 +67,8 @@ func removeAutostart(_ string) error {
 	_ = exec.Command("launchctl", "unload", p).Run()
 	_ = os.Remove(p)
 	return nil
+}
+func daemonImage(pid int) (string, error) {
+	b, err := exec.Command("/bin/ps", "-p", fmt.Sprint(pid), "-o", "comm=").Output()
+	return strings.TrimSpace(string(b)), err
 }

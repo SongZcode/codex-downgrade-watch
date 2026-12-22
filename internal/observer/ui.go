@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"html"
 	"strings"
-	"time"
 )
 
 func renderStatusHTML(snap StateSnapshot) string {
@@ -19,22 +18,28 @@ func renderStatusHTML(snap StateSnapshot) string {
 	switch snap.OverallVerdict {
 	case VerdictNormal:
 		if snap.RecoveredAt != "" {
-			heroTitle = "🎉 已恢复正常！"
+			heroTitle = "🟢 已重新观察到安全缓冲"
 		} else {
-			heroTitle = "✅ 没有降智，正常使用中"
+			heroTitle = "🟢 已观察到安全缓冲"
 		}
 		heroClass = "ok"
 	case VerdictSuspect:
-		heroTitle = "⚠️ 疑似降智，请再聊 1 句确认"
+		heroTitle = "待观察 · 本轮缺少信号"
 		heroClass = "warn"
-	case VerdictDowngraded:
-		heroTitle = "🚨 已被降智（切到小模型了）"
-		heroClass = "bad"
+	case VerdictSignalMissing:
+		heroTitle = "⚠️ 连续缺少安全缓冲信号"
+		heroClass = "warn"
+	case VerdictModelMismatch:
+		heroTitle = "⚠️ 上游模型名称不一致"
+		heroClass = "warn"
+	case VerdictDisabled:
+		heroTitle = "安全缓冲已关闭"
+		heroClass = "info"
 	case VerdictUnverifiedRelay:
-		heroTitle = "❓ 当前中转站不支持检测"
+		heroTitle = "检测信息不足"
 		heroClass = "purple"
 	case VerdictUnsupportedEndpoint:
-		heroTitle = "ℹ️ API Key 模式无需检测"
+		heroTitle = "官方 API 不适用"
 		heroClass = "info"
 	default:
 		if snap.Retesting {
@@ -43,7 +48,13 @@ func renderStatusHTML(snap StateSnapshot) string {
 		}
 	}
 
-	_ = time.Now // keep time package available if needed
+	if snap.Stale {
+		heroTitle, heroClass = "历史记录 · 等待新对话", "neutral"
+	}
+	if snap.EffortIssue != "" {
+		heroTitle, heroClass = "推理参数不兼容", "warn"
+		snap.OverallSummary = snap.EffortIssue
+	}
 	return fmt.Sprintf(`<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -127,7 +138,7 @@ func renderStatusHTML(snap StateSnapshot) string {
   details{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:12px 16px}
   summary{cursor:pointer;font-size:13px;color:var(--muted);font-weight:500;user-select:none}
   .tech-meta{margin:12px 0;font-size:12px;color:var(--muted);word-break:break-all;line-height:1.7}
-  .tech-table{font-size:12px}
+  .tech-table{font-size:12px;overflow-wrap:anywhere}#tech-list{overflow-x:auto}.tag.warn{color:var(--alert-text);background:var(--warn-bg)}button:disabled{opacity:.55}
   .tech-table th,.tech-table td{padding:6px}
   .toast{position:fixed;bottom:20px;left:50%%;transform:translateX(-50%%);background:var(--toast-bg);color:var(--toast-text);padding:10px 16px;border-radius:10px;font-size:13px;opacity:0;pointer-events:none;transition:opacity .2s;max-width:90vw;text-align:center;box-shadow:0 4px 14px rgba(0,0,0,.2)}
   .toast.show{opacity:1}
@@ -143,8 +154,8 @@ func renderStatusHTML(snap StateSnapshot) string {
   <div id="meta-row" class="meta-row"></div>
   <div id="extra-alerts"></div>
   <div class="actions">
-    <button id="btn-retest" class="btn primary" onclick="doRetest()">复测是否恢复</button>
-    <button id="btn-sim" class="btn" onclick="doSimulate()">试看警报效果</button>
+    <button id="btn-retest" class="btn primary" onclick="doRetest()">开始复测</button>
+    <button id="btn-sim" class="btn" onclick="doSimulate()">演练一次提醒</button>
     <button id="btn-mute" class="btn" onclick="toggleAlerts()">对话内提醒：已开启</button>
     <button class="btn" onclick="doClear()">清空记录</button>
     <span class="live"><span class="dot"></span><span id="live-text">每 5 秒自动更新 · 0 额外消耗</span></span>
@@ -187,23 +198,6 @@ function fmtLocalTime(iso) {
   return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + hm;
 }
 
-function fmtDuration(startIso, endIso) {
-  if (!startIso) return '';
-  const a = new Date(startIso).getTime();
-  const b = endIso ? new Date(endIso).getTime() : Date.now();
-  if (isNaN(a) || isNaN(b) || b <= a) return '不到 1 分钟';
-  const mins = Math.floor((b - a) / 60000);
-  if (mins < 1) return '不到 1 分钟';
-  const days = Math.floor(mins / 1440);
-  const hours = Math.floor((mins %% 1440) / 60);
-  const remMins = mins %% 60;
-  if (days > 0 && hours > 0) return days + ' 天 ' + hours + ' 小时';
-  if (days > 0) return days + ' 天';
-  if (hours > 0 && remMins > 0) return hours + ' 小时 ' + remMins + ' 分钟';
-  if (hours > 0) return hours + ' 小时';
-  return remMins + ' 分钟';
-}
-
 function toast(msg) {
   const el = document.getElementById('toast');
   el.textContent = msg;
@@ -226,37 +220,48 @@ function render(s) {
 
   verEl.textContent = s.app_version ? ('v' + s.app_version) : 'codex-downgrade-watch';
 
-  let cls = 'neutral', title = '💬 还没有检测记录', btnLabel = '重新测一次';
+  let cls = 'neutral', title = '💬 还没有检测记录', btnLabel = '开始复测';
   const v = s.overall_verdict || 'no_data';
   if (v === 'normal') {
     cls = 'ok';
-    title = s.recovered_at ? '🎉 已恢复正常！' : '✅ 没有降智，正常使用中';
-    btnLabel = '重新测一次';
+    title = s.recovered_at ? '🟢 已重新观察到安全缓冲' : '🟢 已观察到安全缓冲';
+    btnLabel = '开始复测';
   } else if (v === 'suspect') {
     cls = 'warn';
-    title = '⚠️ 疑似降智，请再聊 1 句确认';
-    btnLabel = '重新复测';
-  } else if (v === 'downgraded') {
-    cls = 'bad';
-    title = '🚨 已被降智（偷偷切到小模型了）';
-    btnLabel = '复测是否恢复';
+    title = '待观察 · 本轮缺少信号';
+    btnLabel = '开始复测';
+  } else if (v === 'model_mismatch') {
+    cls = 'warn';
+    title = '⚠️ 上游模型名称不一致';
+  } else if (v === 'disabled') {
+    cls = 'info';
+    title = '安全缓冲已关闭';
+  } else if (v === 'signal_missing') {
+    cls = 'warn';
+    title = '⚠️ 连续缺少安全缓冲信号';
+    btnLabel = '开始复测';
   } else if (v === 'unverified_relay') {
     cls = 'purple';
-    title = '❓ 当前中转站不支持检测';
-    btnLabel = '重新测一次';
+    title = '检测信息不足';
+    btnLabel = '开始复测';
   } else if (v === 'unsupported_endpoint') {
     cls = 'info';
-    title = 'ℹ️ API Key 模式无需检测';
-    btnLabel = '重新测一次';
+    title = '官方 API 不适用';
+    btnLabel = '开始复测';
   } else if (s.retesting) {
     cls = 'info';
-    title = s.downgrade_since ? '🔍 等待复测是否恢复…' : '🔍 等待新对话检测…';
+    title = '🔍 等待新对话检测…';
     btnLabel = '重新等待';
   }
 
+  if (s.stale) { title = '历史记录 · 等待新对话'; cls = 'neutral'; }
   hero.className = 'hero ' + cls;
   titleEl.textContent = title;
-  descEl.textContent = s.overall_summary || '';
+  descEl.textContent = s.effort_issue || s.overall_summary || '';
+  if (s.effort_issue) {
+    hero.className='hero warn';
+    titleEl.textContent='推理参数不兼容';
+  }
   retestBtn.textContent = btnLabel;
 
   if (s.inline_alerts_disabled) {
@@ -266,35 +271,32 @@ function render(s) {
     muteBtn.textContent = '🔔 对话内提醒：已开启';
     muteBtn.className = 'btn';
   }
-  simBtn.textContent = s.pending_simulation ? '🎯 演练已就绪（去发1句）' : '试看警报效果';
+  simBtn.textContent = s.pending_simulation ? '🎯 演练已就绪（点击取消）' : '演练一次提醒';
 
   const pills = [];
   if ((s.account_count || 0) > 1 && s.active_account_label) {
     pills.push('当前：' + s.active_account_label + '（共 ' + s.account_count + ' 个已自动隔离）');
   }
   if (s.last_checked_at) pills.push('最近检测：' + fmtLocalTime(s.last_checked_at));
-  if (s.last_model) pills.push('当前模型：' + s.last_model);
+  if (s.last_model) pills.push('最近请求：' + s.last_model);
   if (s.plan_type) pills.push('套餐：' + s.plan_type);
   if (s.quota_5h_percent) pills.push('5h 用量：' + s.quota_5h_percent + '%%');
   if (s.quota_7d_percent) pills.push('7d 用量：' + s.quota_7d_percent + '%%');
-  if (s.downgrade_since && v !== 'normal') {
-    pills.push('已降智：' + fmtDuration(s.downgrade_since) + '（自 ' + fmtLocalTime(s.downgrade_since) + '）');
-  }
-  if (s.recovered_at && v === 'normal') {
-    const dur = s.last_downgrade_since ? '（曾降智 ' + fmtDuration(s.last_downgrade_since, s.recovered_at) + '）' : '';
-    pills.push('恢复于：' + fmtLocalTime(s.recovered_at) + dur);
-  }
+  if (s.consecutive_misses) pills.push('连续缺失 ' + s.consecutive_misses + ' 轮');
+  if (s.recovered_at && v==='normal') pills.push('信号恢复于 ' + fmtLocalTime(s.recovered_at));
   metaEl.innerHTML = pills.map(p => '<span class="meta-pill">' + esc(p) + '</span>').join('');
 
   const alerts = [];
   if (s.inline_alerts_disabled) {
-    alerts.push('当前已静音：后台仍在零消耗静默检测，但不会往 Codex 回复末尾插入提醒文字。');
+    alerts.push('当前已静音，仍会记录信号。');
   }
+  simBtn.disabled = !!s.inline_alerts_disabled && !s.pending_simulation;
+  simBtn.title = simBtn.disabled ? '请先开启对话内提醒' : '';
   if (s.pending_simulation) {
-    alerts.push('警报演练已就绪：现在去 Codex 随便发一句话，回复末尾就会亮起演练警报（仅触发一次，自动解除）。');
+    alerts.push('下一次适合显示提醒的文本回复将演练一次信号提示。');
   }
-  if (s.mixed_pool_warning) alerts.push(s.mixed_pool_warning);
-  if (s.stale && v !== 'no_data') alerts.push('上次检测已是 24 小时以前了，在 Codex 里随便聊一句即可查看今天是否恢复。');
+
+  if (s.stale && v !== 'no_data') alerts.push('上次有效记录已超过 24 小时。');
   alertsEl.innerHTML = alerts.map(a => '<div class="alert">💡 ' + esc(a) + '</div>').join('');
 
   const allTurns = Array.isArray(s.recent_turns) ? s.recent_turns : [];
@@ -306,10 +308,13 @@ function render(s) {
     const rows = mainTurns.map(t => {
       const m = t.requested_model || t.response_model || '-';
       let tag = '<span class="tag muted">未知</span>';
-      if (t.verdict === 'normal') tag = '<span class="tag ok">✅ 正常</span>';
-      else if (t.verdict === 'downgraded') tag = '<span class="tag bad">❌ 降智</span>';
-      else if (t.verdict === 'unverified_relay') tag = '<span class="tag purple">❓ 中转不支持</span>';
-      else if (t.verdict === 'unsupported_endpoint') tag = '<span class="tag muted">API Key 不适用</span>';
+      if (t.verdict === 'normal') tag = '<span class="tag ok">观察到开启</span>';
+      else if (t.verdict === 'signal_missing') tag = '<span class="tag warn">连续缺失</span>';
+      else if (t.verdict === 'suspect') tag = '<span class="tag warn">单次缺失</span>';
+      else if (t.verdict === 'disabled') tag = '<span class="tag muted">明确关闭</span>';
+      else if (t.verdict === 'model_mismatch') tag = '<span class="tag warn">模型名有差异</span>';
+      else if (t.verdict === 'unverified_relay') tag = '<span class="tag purple">无法判断</span>';
+      else if (t.verdict === 'unsupported_endpoint') tag = '<span class="tag muted">官方 API 不适用</span>';
       return '<tr><td>' + esc(fmtLocalTime(t.timestamp)) + '</td><td>' + esc(m) + '</td><td>' + tag + '</td></tr>';
     }).join('');
     simpleEl.innerHTML = '<table><thead><tr><th>时间</th><th>模型</th><th>结果</th></tr></thead><tbody>' + rows + '</tbody></table>';
@@ -319,45 +324,51 @@ function render(s) {
   document.getElementById('tech-meta').textContent =
     '上游：' + (s.upstream_url || '-') +
     ' · 监听：' + (s.listen_addr || '-') +
-    ' · 账号桶：' + (s.active_account_key || 'default') +
+    ' · 账号指纹：' + (s.active_account_key || 'default') +
     '（共 ' + (s.account_count || 1) + ' 个）' +
-    ' · 有效前沿回合：' + (s.frontier_turns || 0) +
-    '（正常 ' + (s.frontier_normal_turns || 0) + ' / 缺失 ' + (s.frontier_missing_turns || 0) + ' / 未透传 ' + (s.frontier_unverified_turns || 0) + '）' +
-    (learned.length ? (' · 已自动学习旗舰模型：' + learned.join(', ')) : '');
+    ' · 可比较回合：' + (s.frontier_turns || 0) +
+    '（观察到开启 ' + (s.frontier_normal_turns || 0) + ' / 缺失 ' + (s.frontier_missing_turns || 0) + '） · 其他 ' + (s.frontier_unverified_turns || 0) +
+    (learned.length ? (' · 已观察到信号的模型：' + learned.join(', ')) : '');
 
   const techEl = document.getElementById('tech-list');
   if (allTurns.length === 0) {
     techEl.innerHTML = '<div class="empty">暂无原始记录</div>';
   } else {
     const trows = allTurns.slice(-30).reverse().map(t => {
-      let sb = '缺失';
-      if (!t.metadata_observed) sb = '无元数据';
-      else if (t.safety_buffering_enabled) sb = 'true';
-      else if (t.verdict === 'unverified_relay') sb = '未透传';
-      else if (t.verdict === 'skipped') sb = '-';
-      return '<tr><td>' + esc(fmtLocalTime(t.timestamp)) + '</td><td>' + esc(t.transport) + '</td><td>' +
-        esc(t.requested_model || t.response_model) + '</td><td>' + esc(sb) + '</td><td>' +
-        esc(t.faster_model || '-') + '</td><td>' + (t.output_tokens || 0) + ' / ' + (t.reasoning_tokens || 0) +
-        '</td><td>' + esc(t.verdict) + '</td></tr>';
+      const sb = t.safety_buffering_state || 'legacy';
+      const count = (t.metadata_frames||0)+' / '+(t.signal_values||0)+' / '+(t.unrelated_frames||0);
+      const models = [t.requested_model,t.response_model,t.server_model].map(m=>esc(m || '-')).join('<br>');
+      return '<tr><td>' + esc(fmtLocalTime(t.timestamp)) + '<br>' + esc(t.transport) + '<br>' + esc(t.reasoning_effort === 'disabled' ? '持续模式 (disabled)' : t.reasoning_effort || '-') + '</td><td>' +
+        models + '</td><td>' + esc(sb) + '<br>' + esc(t.faster_model || '-') + '</td><td>' +
+        esc(count) + '</td><td>' + (t.output_tokens||0) + ' / ' + (t.reasoning_tokens||0) +
+        '</td><td>' + esc(t.note || t.verdict) + '</td></tr>';
     }).join('');
-    techEl.innerHTML = '<table class="tech-table"><thead><tr><th>时间</th><th>协议</th><th>模型</th><th>safety-buffering</th><th>faster-model</th><th>out/rsn</th><th>verdict</th></tr></thead><tbody>' + trows + '</tbody></table>';
+    techEl.innerHTML = '<table class="tech-table"><thead><tr><th>时间 / 协议 / 推理</th><th>请求 / 返回 / 服务端</th><th>安全缓冲 / 备选</th><th>元数据帧 / 字段值 / 忽略覆盖</th><th>输出 / 推理</th><th>依据</th></tr></thead><tbody>' + trows + '</tbody></table>';
   }
 }
 
 async function poll() {
   try {
     const r = await fetch(PREFIX + 'status?format=json', {cache: 'no-store'});
-    if (r.ok) render(await r.json());
-  } catch (e) {}
+    if (!r.ok) throw new Error();
+    render(await r.json());
+    document.getElementById('live-text').textContent='已连接 · 每 5 秒自动更新';
+    document.querySelector('.live .dot').hidden=false;
+  } catch (e) {
+    document.getElementById('live-text').textContent='代理已断开 · 当前为历史记录';
+    document.querySelector('.live .dot').hidden=true;
+    document.getElementById('hero').className='hero neutral';
+    document.getElementById('hero-title').textContent='本地代理已断开';
+    document.getElementById('hero-desc').textContent='下方显示上一次成功连接时的记录。';
+  }
 }
 
 async function doRetest() {
   try {
     const r = await fetch(PREFIX + 'retest', {method: 'POST'});
-    if (r.ok) {
-      render(await r.json());
-      toast('已进入复测模式：现在去 Codex 正常发一句话，页面和回复会自动显示结果！');
-    }
+    if (!r.ok) throw new Error();
+    render(await r.json());
+    toast('已保留历史，等待新对话。');
   } catch (e) { toast('操作失败，请确认本地代理正在运行'); }
 }
 
@@ -365,13 +376,12 @@ async function doSimulate() {
   try {
     const mode = currentSnap.pending_simulation ? 'off' : 'downgraded';
     const r = await fetch(PREFIX + 'simulate?mode=' + encodeURIComponent(mode), {method: 'POST'});
-    if (r.ok) {
-      render(await r.json());
-      if (mode === 'off') {
-        toast('已取消警报演练');
-      } else {
-        toast('已武装演练：去 Codex 随便发一句话就能看到降智警报效果（触发 1 次自动解除）');
-      }
+    if (!r.ok) throw new Error();
+    render(await r.json());
+    if (mode === 'off' || !currentSnap.pending_simulation) {
+      toast('已取消警报演练');
+    } else {
+      toast('已安排一次提醒演练');
     }
   } catch (e) { toast('操作失败，请确认本地代理正在运行'); }
 }
@@ -380,20 +390,19 @@ async function toggleAlerts() {
   try {
     const nextEnabled = !!currentSnap.inline_alerts_disabled;
     const r = await fetch(PREFIX + 'alerts?enabled=' + (nextEnabled ? 'true' : 'false'), {method: 'POST'});
-    if (r.ok) {
-      render(await r.json());
-      toast(nextEnabled ? '已恢复 Codex 对话内自动提醒' : '已静音：后台仍检测，但不再向回复末尾插字');
-    }
+    if (!r.ok) throw new Error();
+    render(await r.json());
+    toast(nextEnabled ? '已恢复 Codex 对话内自动提醒' : '已静音：后台仍检测，但不再向回复末尾插字');
   } catch (e) { toast('操作失败，请确认本地代理正在运行'); }
 }
 
 async function doClear() {
+  if(!confirm('清空所有账号的本地检测记录？')) return;
   try {
     const r = await fetch(PREFIX + 'clear', {method: 'POST'});
-    if (r.ok) {
-      render(await r.json());
-      toast('已清空全部历史记录');
-    }
+    if (!r.ok) throw new Error();
+    render(await r.json());
+    toast('已清空全部历史记录');
   } catch (e) { toast('操作失败，请确认本地代理正在运行'); }
 }
 

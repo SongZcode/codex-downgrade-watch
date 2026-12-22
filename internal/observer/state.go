@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -24,21 +25,22 @@ const (
 	HeaderPrimaryUsedPercent         = "x-codex-primary-used-percent"
 	HeaderSecondaryUsedPercent       = "x-codex-secondary-used-percent"
 
-	DefaultAccountKey    = "default"
-	MaxRecordedTurns     = 100
-	MaxTrackedAccounts   = 32
-	MissChainTTL         = 24 * time.Hour
-	StaleAfter           = 24 * time.Hour
-	DowngradeAlertRepeat = 24 * time.Hour
+	DefaultAccountKey  = "default"
+	MaxRecordedTurns   = 100
+	MaxTrackedAccounts = 32
+	MissChainTTL       = 24 * time.Hour
+	StaleAfter         = 24 * time.Hour
 )
 
-// Verdict represents the downgrade assessment for a turn or overall state.
+// Verdict represents the observed signal for a turn or overall state.
 type Verdict string
 
 const (
 	VerdictNormal              Verdict = "normal"
 	VerdictSuspect             Verdict = "suspect"
-	VerdictDowngraded          Verdict = "downgraded"
+	VerdictSignalMissing       Verdict = "signal_missing"
+	VerdictDisabled            Verdict = "disabled"
+	VerdictModelMismatch       Verdict = "model_mismatch"
 	VerdictUnverifiedRelay     Verdict = "unverified_relay"
 	VerdictUnsupportedEndpoint Verdict = "unsupported_endpoint"
 	VerdictSkipped             Verdict = "skipped"
@@ -51,16 +53,25 @@ type AlertKind string
 const (
 	AlertNone            AlertKind = ""
 	AlertWelcome         AlertKind = "welcome"
-	AlertDowngraded      AlertKind = "downgraded"
-	AlertStillDown       AlertKind = "still_downgraded"
+	AlertMissing         AlertKind = "signal_missing"
+	AlertModelMismatch   AlertKind = "model_mismatch"
 	AlertRecovered       AlertKind = "recovered"
 	AlertUnverifiedRelay AlertKind = "unverified_relay"
-	AlertMixedPoolMiss   AlertKind = "mixed_pool_miss"
-	AlertSimulated       AlertKind = "simulated"
+
+	AlertSimulated AlertKind = "simulated"
 )
 
 // TurnRecord captures one passively observed Codex turn (zero extra upstream calls).
 type TurnRecord struct {
+	ReasoningEffort        string    `json:"reasoning_effort,omitempty"`
+	Signal                 Signal    `json:"safety_buffering_state"`
+	MetadataFrames         int       `json:"metadata_frames,omitempty"`
+	SignalValues           int       `json:"signal_values,omitempty"`
+	UnrelatedFrames        int       `json:"unrelated_frames,omitempty"`
+	TurnStateObserved      bool      `json:"turn_state_observed,omitempty"`
+	ServerModel            string    `json:"server_model,omitempty"`
+	TurnKey                string    `json:"turn_key,omitempty"`
+	ResetAfter             bool      `json:"reset_after,omitempty"`
 	Timestamp              string    `json:"timestamp"`
 	AccountKey             string    `json:"account_key,omitempty"`
 	Transport              string    `json:"transport"` // "http_sse", "http_json", "websocket"
@@ -84,81 +95,79 @@ type TurnRecord struct {
 	Note                   string    `json:"note,omitempty"`
 }
 
-// AccountState isolates downgrade/recovery history per account fingerprint so
-// switching accounts never mixes downgrade timers or triggers false recovery alerts.
+// AccountState keeps signal history separate across account switches.
 type AccountState struct {
-	AccountKey              string       `json:"account_key"`
-	Label                   string       `json:"label,omitempty"`
-	UpstreamHost            string       `json:"upstream_host,omitempty"`
-	OverallVerdict          Verdict      `json:"overall_verdict"`
-	OverallSummary          string       `json:"overall_summary"`
-	ConsecutiveMisses       int          `json:"consecutive_misses"`
-	TotalObservedTurns      int          `json:"total_observed_turns"`
-	FrontierTurns           int          `json:"frontier_turns"`
-	FrontierNormalTurns     int          `json:"frontier_normal_turns"`
-	FrontierMissingTurns    int          `json:"frontier_missing_turns"`
-	FrontierUnverifiedTurns int          `json:"frontier_unverified_turns"`
-	LastNormalAt            string       `json:"last_normal_at,omitempty"`
-	LastMissingAt           string       `json:"last_missing_at,omitempty"`
-	LastCheckedAt           string       `json:"last_checked_at,omitempty"`
-	LastModel               string       `json:"last_model,omitempty"`
-	PlanType                string       `json:"plan_type,omitempty"`
-	Quota5hPercent          string       `json:"quota_5h_percent,omitempty"`
-	Quota7dPercent          string       `json:"quota_7d_percent,omitempty"`
-	DowngradeSince          string       `json:"downgrade_since,omitempty"`
-	RecoveredAt             string       `json:"recovered_at,omitempty"`
-	LastDowngradeSince      string       `json:"last_downgrade_since,omitempty"`
-	LastAlertedAt           string       `json:"last_alerted_at,omitempty"`
-	LastAlertKind           AlertKind    `json:"last_alert_kind,omitempty"`
-	Retesting               bool         `json:"retesting,omitempty"`
-	RetestRequestedAt       string       `json:"retest_requested_at,omitempty"`
-	MixedPoolWarning        string       `json:"mixed_pool_warning,omitempty"`
-	MixedPoolDetected       bool         `json:"mixed_pool_detected,omitempty"`
-	Stale                   bool         `json:"stale,omitempty"`
-	UpdatedAt               string       `json:"updated_at,omitempty"`
-	RecentTurns             []TurnRecord `json:"recent_turns"`
+	EffortIssue             string    `json:"effort_issue,omitempty"`
+	AccountKey              string    `json:"account_key"`
+	Label                   string    `json:"label,omitempty"`
+	UpstreamHost            string    `json:"upstream_host,omitempty"`
+	OverallVerdict          Verdict   `json:"overall_verdict"`
+	OverallSummary          string    `json:"overall_summary"`
+	ConsecutiveMisses       int       `json:"consecutive_misses"`
+	TotalObservedTurns      int       `json:"total_observed_turns"`
+	FrontierTurns           int       `json:"frontier_turns"`
+	FrontierNormalTurns     int       `json:"frontier_normal_turns"`
+	FrontierMissingTurns    int       `json:"frontier_missing_turns"`
+	FrontierUnverifiedTurns int       `json:"frontier_unverified_turns"`
+	LastNormalAt            string    `json:"last_normal_at,omitempty"`
+	LastMissingAt           string    `json:"last_missing_at,omitempty"`
+	LastCheckedAt           string    `json:"last_checked_at,omitempty"`
+	LastModel               string    `json:"last_model,omitempty"`
+	PlanType                string    `json:"plan_type,omitempty"`
+	Quota5hPercent          string    `json:"quota_5h_percent,omitempty"`
+	Quota7dPercent          string    `json:"quota_7d_percent,omitempty"`
+	SignalMissingSince      string    `json:"signal_missing_since,omitempty"`
+	RecoveredAt             string    `json:"recovered_at,omitempty"`
+	LastSignalMissingSince  string    `json:"last_signal_missing_since,omitempty"`
+	LastAlertedAt           string    `json:"last_alerted_at,omitempty"`
+	LastAlertKind           AlertKind `json:"last_alert_kind,omitempty"`
+	Retesting               bool      `json:"retesting,omitempty"`
+	RetestRequestedAt       string    `json:"retest_requested_at,omitempty"`
+
+	Stale       bool         `json:"stale,omitempty"`
+	UpdatedAt   string       `json:"updated_at,omitempty"`
+	RecentTurns []TurnRecord `json:"recent_turns"`
 }
 
 // StateSnapshot is persisted to disk so CLI and local status share it.
 // Top-level fields mirror the currently active account for backward compatibility.
 type StateSnapshot struct {
-	Version                    int                      `json:"version"`
-	AppVersion                 string                   `json:"app_version,omitempty"`
-	UpdatedAt                  string                   `json:"updated_at"`
-	ListenAddr                 string                   `json:"listen_addr,omitempty"`
-	UpstreamURL                string                   `json:"upstream_url,omitempty"`
-	ActiveAccountKey           string                   `json:"active_account_key,omitempty"`
-	ActiveAccountLabel         string                   `json:"active_account_label,omitempty"`
-	AccountCount               int                      `json:"account_count,omitempty"`
-	OverallVerdict             Verdict                  `json:"overall_verdict"`
-	OverallSummary             string                   `json:"overall_summary"`
-	ConsecutiveMisses          int                      `json:"consecutive_misses"`
-	TotalObservedTurns         int                      `json:"total_observed_turns"`
-	FrontierTurns              int                      `json:"frontier_turns"`
-	FrontierNormalTurns        int                      `json:"frontier_normal_turns"`
-	FrontierMissingTurns       int                      `json:"frontier_missing_turns"`
-	FrontierUnverifiedTurns    int                      `json:"frontier_unverified_turns"`
-	LastNormalAt               string                   `json:"last_normal_at,omitempty"`
-	LastMissingAt              string                   `json:"last_missing_at,omitempty"`
-	LastCheckedAt              string                   `json:"last_checked_at,omitempty"`
-	LastModel                  string                   `json:"last_model,omitempty"`
-	PlanType                   string                   `json:"plan_type,omitempty"`
-	Quota5hPercent             string                   `json:"quota_5h_percent,omitempty"`
-	Quota7dPercent             string                   `json:"quota_7d_percent,omitempty"`
-	DowngradeSince             string                   `json:"downgrade_since,omitempty"`
-	RecoveredAt                string                   `json:"recovered_at,omitempty"`
-	LastDowngradeSince         string                   `json:"last_downgrade_since,omitempty"`
-	LastAlertedAt              string                   `json:"last_alerted_at,omitempty"`
-	LastAlertKind              AlertKind                `json:"last_alert_kind,omitempty"`
-	Retesting                  bool                     `json:"retesting,omitempty"`
-	RetestRequestedAt          string                   `json:"retest_requested_at,omitempty"`
-	PendingSimulation          string                   `json:"pending_simulation,omitempty"` // "", "downgraded", "still", "recovered"
-	WelcomePending             bool                     `json:"welcome_pending,omitempty"`
-	InlineAlertsDisabled       bool                     `json:"inline_alerts_disabled,omitempty"`
-	MixedPoolWarning           string                   `json:"mixed_pool_warning,omitempty"`
-	MixedPoolDetected          bool                     `json:"mixed_pool_detected,omitempty"`
+	EffortIssue             string    `json:"effort_issue,omitempty"`
+	Version                 int       `json:"version"`
+	AppVersion              string    `json:"app_version,omitempty"`
+	UpdatedAt               string    `json:"updated_at"`
+	ListenAddr              string    `json:"listen_addr,omitempty"`
+	UpstreamURL             string    `json:"upstream_url,omitempty"`
+	ActiveAccountKey        string    `json:"active_account_key,omitempty"`
+	ActiveAccountLabel      string    `json:"active_account_label,omitempty"`
+	AccountCount            int       `json:"account_count,omitempty"`
+	OverallVerdict          Verdict   `json:"overall_verdict"`
+	OverallSummary          string    `json:"overall_summary"`
+	ConsecutiveMisses       int       `json:"consecutive_misses"`
+	TotalObservedTurns      int       `json:"total_observed_turns"`
+	FrontierTurns           int       `json:"frontier_turns"`
+	FrontierNormalTurns     int       `json:"frontier_normal_turns"`
+	FrontierMissingTurns    int       `json:"frontier_missing_turns"`
+	FrontierUnverifiedTurns int       `json:"frontier_unverified_turns"`
+	LastNormalAt            string    `json:"last_normal_at,omitempty"`
+	LastMissingAt           string    `json:"last_missing_at,omitempty"`
+	LastCheckedAt           string    `json:"last_checked_at,omitempty"`
+	LastModel               string    `json:"last_model,omitempty"`
+	PlanType                string    `json:"plan_type,omitempty"`
+	Quota5hPercent          string    `json:"quota_5h_percent,omitempty"`
+	Quota7dPercent          string    `json:"quota_7d_percent,omitempty"`
+	SignalMissingSince      string    `json:"signal_missing_since,omitempty"`
+	RecoveredAt             string    `json:"recovered_at,omitempty"`
+	LastSignalMissingSince  string    `json:"last_signal_missing_since,omitempty"`
+	LastAlertedAt           string    `json:"last_alerted_at,omitempty"`
+	LastAlertKind           AlertKind `json:"last_alert_kind,omitempty"`
+	Retesting               bool      `json:"retesting,omitempty"`
+	RetestRequestedAt       string    `json:"retest_requested_at,omitempty"`
+	PendingSimulation       string    `json:"pending_simulation,omitempty"` // "", "downgraded", "still", "recovered"
+	WelcomePending          bool      `json:"welcome_pending,omitempty"`
+	InlineAlertsDisabled    bool      `json:"inline_alerts_disabled,omitempty"`
+
 	Stale                      bool                     `json:"stale,omitempty"`
-	VerifiedUpstreams          map[string]bool          `json:"verified_upstreams,omitempty"`
 	UnverifiedNoticedUpstreams map[string]bool          `json:"unverified_noticed_upstreams,omitempty"`
 	LearnedFrontierModels      map[string]bool          `json:"learned_frontier_models,omitempty"`
 	Accounts                   map[string]*AccountState `json:"accounts,omitempty"`
@@ -180,6 +189,10 @@ func AccountFingerprint(upstreamHost, chatgptAccountID, authHeader string) strin
 	switch {
 	case acctID != "":
 		identity = "acct:" + host + ":" + acctID
+		// A Team workspace can be shared by several users.
+		if user := extractStableJWTIdentity(token); user != "" {
+			identity += ":" + user
+		}
 	case token != "":
 		if jwtID := extractStableJWTIdentity(token); jwtID != "" {
 			identity = "jwt:" + host + ":" + jwtID
@@ -209,11 +222,11 @@ func extractStableJWTIdentity(token string) string {
 	acctID := strings.TrimSpace(gjson.GetBytes(payload, `https://api\.openai\.com/auth.chatgpt_account_id`).String())
 	userID := strings.TrimSpace(gjson.GetBytes(payload, `https://api\.openai\.com/auth.chatgpt_user_id`).String())
 	sub := strings.TrimSpace(gjson.GetBytes(payload, "sub").String())
+	if userID == "" {
+		userID = sub
+	}
 	if acctID != "" || userID != "" {
 		return acctID + "|" + userID
-	}
-	if sub != "" {
-		return "sub:" + sub
 	}
 	return ""
 }
@@ -233,10 +246,10 @@ func IsOpenAIAPIKeyHost(host string) bool {
 
 func normalizeHost(host string) string {
 	h := strings.ToLower(strings.TrimSpace(host))
-	if idx := strings.LastIndex(h, ":"); idx > 0 && !strings.Contains(h[idx:], "]") {
-		h = h[:idx]
+	if name, _, err := net.SplitHostPort(h); err == nil {
+		h = name
 	}
-	return strings.Trim(h, "[]")
+	return strings.TrimSuffix(strings.Trim(h, "[]"), ".")
 }
 
 // IsExcludedNonFrontierModel reports whether model is a known helper, mini, or
@@ -275,8 +288,7 @@ func IsExcludedNonFrontierModel(model string) bool {
 	return false
 }
 
-// IsFrontierSafetyBufferedModel reports whether model is an OpenAI frontier Codex model
-// expected to emit x-codex-safety-buffering-enabled: true when NOT downgraded.
+// IsFrontierSafetyBufferedModel defines the models watched by default.
 func IsFrontierSafetyBufferedModel(model string) bool {
 	m := strings.ToLower(strings.TrimSpace(model))
 	if IsExcludedNonFrontierModel(m) {
@@ -296,40 +308,6 @@ func IsFrontierSafetyBufferedModel(model string) bool {
 	return false
 }
 
-// FormatHumanDuration renders a duration in plain Chinese (e.g. "3 天 2 小时", "4 小时", "18 分钟", "不到 1 分钟").
-func FormatHumanDuration(d time.Duration) string {
-	if d < 0 {
-		d = 0
-	}
-	if d < time.Minute {
-		return "不到 1 分钟"
-	}
-	days := int(d / (24 * time.Hour))
-	hours := int((d % (24 * time.Hour)) / time.Hour)
-	mins := int((d % time.Hour) / time.Minute)
-	switch {
-	case days > 0 && hours > 0:
-		return fmt.Sprintf("%d 天 %d 小时", days, hours)
-	case days > 0:
-		return fmt.Sprintf("%d 天", days)
-	case hours > 0 && mins > 0:
-		return fmt.Sprintf("%d 小时 %d 分钟", hours, mins)
-	case hours > 0:
-		return fmt.Sprintf("%d 小时", hours)
-	default:
-		return fmt.Sprintf("%d 分钟", mins)
-	}
-}
-
-func formatLocalShortTime(t time.Time) string {
-	lt := t.In(time.Local)
-	now := time.Now().In(time.Local)
-	if lt.Year() == now.Year() && lt.YearDay() == now.YearDay() {
-		return "今天 " + lt.Format("15:04")
-	}
-	return lt.Format("01-02 15:04")
-}
-
 // StateStore manages thread-safe passive turn history persisted as atomic JSON.
 type StateStore struct {
 	mu       sync.Mutex
@@ -343,7 +321,7 @@ func newEmptyAccountState(accountKey, label string) *AccountState {
 		AccountKey:     accountKey,
 		Label:          label,
 		OverallVerdict: VerdictNoData,
-		OverallSummary: "还没有检测记录。平时正常用 Codex 就行，正常时完全隐身，一降智会自动在回复底部报警。",
+		OverallSummary: "等待下一次正常对话。检测不会额外发送模型请求。",
 		RecentTurns:    []TurnRecord{},
 	}
 }
@@ -353,15 +331,14 @@ func NewStateStore(path, listenAddr, upstreamURL string) (*StateStore, error) {
 		path:  path,
 		nowFn: time.Now,
 		snapshot: StateSnapshot{
-			Version:                    5,
+			Version:                    6,
 			ListenAddr:                 listenAddr,
 			UpstreamURL:                upstreamURL,
 			ActiveAccountKey:           DefaultAccountKey,
 			ActiveAccountLabel:         "账号 #1",
 			AccountCount:               1,
 			OverallVerdict:             VerdictNoData,
-			OverallSummary:             "还没有检测记录。平时正常用 Codex 就行，正常时完全隐身，一降智会自动在回复底部报警。",
-			VerifiedUpstreams:          map[string]bool{},
+			OverallSummary:             "等待下一次正常对话。检测不会额外发送模型请求。",
 			UnverifiedNoticedUpstreams: map[string]bool{},
 			LearnedFrontierModels:      map[string]bool{},
 			Accounts:                   map[string]*AccountState{},
@@ -370,7 +347,7 @@ func NewStateStore(path, listenAddr, upstreamURL string) (*StateStore, error) {
 	}
 	if existing, err := LoadSnapshot(path); err == nil && existing != nil {
 		s.snapshot = *existing
-		s.snapshot.Version = 5
+		s.snapshot.Version = 6
 		s.ensureMapsLocked()
 		if listenAddr != "" {
 			s.snapshot.ListenAddr = listenAddr
@@ -379,6 +356,23 @@ func NewStateStore(path, listenAddr, upstreamURL string) (*StateStore, error) {
 			s.snapshot.UpstreamURL = upstreamURL
 		}
 		s.migrateLegacyAccountLocked()
+		if existing.Version < 6 {
+			// v5 persisted only a boolean. Never treat its false values as fresh evidence.
+			s.snapshot.PendingSimulation = ""
+			s.snapshot.UnverifiedNoticedUpstreams = map[string]bool{}
+			s.snapshot.LearnedFrontierModels = map[string]bool{}
+			for _, a := range s.snapshot.Accounts {
+				a.SignalMissingSince, a.RecoveredAt, a.LastSignalMissingSince, a.LastAlertedAt = "", "", "", ""
+				a.LastAlertKind = AlertNone
+				for i := range a.RecentTurns {
+					t := &a.RecentTurns[i]
+					t.Verdict = VerdictSkipped
+					t.AlertKind = AlertNone
+					t.Note = "旧版记录，未参与新版检测"
+					t.Signal = Signal("legacy")
+				}
+			}
+		}
 		s.recomputeAllAccountsLocked()
 		s.syncTopLevelFromActiveLocked()
 	} else {
@@ -390,9 +384,6 @@ func NewStateStore(path, listenAddr, upstreamURL string) (*StateStore, error) {
 }
 
 func (s *StateStore) ensureMapsLocked() {
-	if s.snapshot.VerifiedUpstreams == nil {
-		s.snapshot.VerifiedUpstreams = map[string]bool{}
-	}
 	if s.snapshot.UnverifiedNoticedUpstreams == nil {
 		s.snapshot.UnverifiedNoticedUpstreams = map[string]bool{}
 	}
@@ -432,9 +423,9 @@ func (s *StateStore) migrateLegacyAccountLocked() {
 
 	acct := newEmptyAccountState(DefaultAccountKey, "账号 #1")
 	acct.RecentTurns = append([]TurnRecord(nil), s.snapshot.RecentTurns...)
-	acct.DowngradeSince = s.snapshot.DowngradeSince
+	acct.SignalMissingSince = s.snapshot.SignalMissingSince
 	acct.RecoveredAt = s.snapshot.RecoveredAt
-	acct.LastDowngradeSince = s.snapshot.LastDowngradeSince
+	acct.LastSignalMissingSince = s.snapshot.LastSignalMissingSince
 	acct.LastAlertedAt = s.snapshot.LastAlertedAt
 	acct.LastAlertKind = s.snapshot.LastAlertKind
 	acct.Retesting = s.snapshot.Retesting
@@ -466,7 +457,7 @@ func (s *StateStore) getOrCreateAccountLocked(key string) *AccountState {
 	// cleanly with the first real authenticated account fingerprint so single-
 	// account users don't see AccountCount=2!
 	if k != DefaultAccountKey && len(s.snapshot.Accounts) == 1 {
-		if def, ok := s.snapshot.Accounts[DefaultAccountKey]; ok && def != nil && len(def.RecentTurns) == 0 && def.DowngradeSince == "" {
+		if def, ok := s.snapshot.Accounts[DefaultAccountKey]; ok && def != nil && len(def.RecentTurns) == 0 && def.SignalMissingSince == "" {
 			delete(s.snapshot.Accounts, DefaultAccountKey)
 		}
 	}
@@ -547,9 +538,6 @@ func LoadSnapshot(path string) (*StateSnapshot, error) {
 	if snap.RecentTurns == nil {
 		snap.RecentTurns = []TurnRecord{}
 	}
-	if snap.VerifiedUpstreams == nil {
-		snap.VerifiedUpstreams = map[string]bool{}
-	}
 	if snap.UnverifiedNoticedUpstreams == nil {
 		snap.UnverifiedNoticedUpstreams = map[string]bool{}
 	}
@@ -564,6 +552,7 @@ func (s *StateStore) SetAppVersion(v string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.snapshot.AppVersion = strings.TrimSpace(v)
+	_ = s.persistLocked()
 }
 
 // ArmWelcome enables the one-time gentle activation notice on the first normal
@@ -582,6 +571,9 @@ func (s *StateStore) SetInlineAlertsEnabled(enabled bool) StateSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.snapshot.InlineAlertsDisabled = !enabled
+	if !enabled {
+		s.snapshot.PendingSimulation = ""
+	}
 	s.snapshot.UpdatedAt = s.now().Format(time.RFC3339)
 	_ = s.persistLocked()
 	return s.cloneLocked()
@@ -593,6 +585,9 @@ func (s *StateStore) SetSimulation(mode string) StateSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	m := strings.ToLower(strings.TrimSpace(mode))
+	if s.snapshot.InlineAlertsDisabled {
+		m = ""
+	}
 	switch m {
 	case "downgrade", "downgraded":
 		s.snapshot.PendingSimulation = "downgraded"
@@ -608,292 +603,204 @@ func (s *StateStore) SetSimulation(mode string) StateSnapshot {
 	return s.cloneLocked()
 }
 
-// PeekAlertForTurn decides BEFORE the final response text finishes whether this
-// turn should append an inline alert banner inside Codex (0 extra tokens).
-func (s *StateStore) PeekAlertForTurn(accountKey, model, upstreamHost string, metadataObserved, codexHeadersObserved, safetyBufferingEnabled bool) (AlertKind, string) {
+func lastEvaluation(a *AccountState) *TurnRecord {
+	if a == nil {
+		return nil
+	}
+	for i := len(a.RecentTurns) - 1; i >= 0; i-- {
+		r := &a.RecentTurns[i]
+		if r.ResetAfter {
+			return nil
+		}
+		if r.FrontierModel && r.Verdict != VerdictSkipped {
+			return r
+		}
+	}
+	return nil
+}
+
+func sameWindow(prev *TurnRecord, rec TurnRecord, now time.Time) bool {
+	if prev == nil || prev.scope() != rec.scope() {
+		return false
+	}
+	last, err := time.Parse(time.RFC3339, prev.Timestamp)
+	return err == nil && !now.Before(last) && now.Sub(last) <= MissChainTTL
+}
+
+// Retries and interleaved calls with the same Codex turn ID count only once.
+func duplicateTurn(a *AccountState, rec TurnRecord, now time.Time) bool {
+	if a == nil || rec.TurnKey == "" {
+		return false
+	}
+	for i := len(a.RecentTurns) - 1; i >= 0; i-- {
+		prev := &a.RecentTurns[i]
+		if prev.ResetAfter {
+			break
+		}
+		if prev.TurnKey == rec.TurnKey && prev.FrontierModel && prev.Verdict != VerdictSkipped {
+			ts, err := time.Parse(time.RFC3339, prev.Timestamp)
+			if err == nil && !now.Before(ts) && now.Sub(ts) <= MissChainTTL {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *StateStore) peekAlert(rec TurnRecord) (AlertKind, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.peekAlertLocked(rec)
+}
 
+func (s *StateStore) peekAlertLocked(rec TurnRecord) (AlertKind, string) {
 	if s.snapshot.InlineAlertsDisabled {
 		return AlertNone, ""
 	}
-	now := s.now()
-	acct := s.snapshot.Accounts[s.normalizeAccountKey(accountKey)]
-
-	// 1. One-shot E2E simulation mode (for testing alert rendering inside Codex).
-	if sim := s.snapshot.PendingSimulation; sim != "" {
-		// Only inject on frontier models (or unknown model before response.created) so
-		// background auto-review / luna helper calls don't steal the simulation!
-		if model != "" && (IsExcludedNonFrontierModel(model) || (!s.isFrontierModelLocked(model) && !safetyBufferingEnabled)) {
-			return AlertNone, ""
-		}
-		switch sim {
-		case "downgraded":
-			return AlertSimulated, fmt.Sprintf(
-				"\n\n---\n> 🚨 **【降智警报·演练】当前账号已被偷偷切到小模型**（发现于 %s）。刚才这条回答未命中真实旗舰大模型，建议先换号或停用；过几天随便聊一句会自动检测是否恢复。",
-				formatLocalShortTime(now),
-			)
-		case "still":
-			return AlertSimulated, "\n\n---\n> 🔴 **【仍未恢复·演练】当前账号已持续降智 3 天 2 小时**。刚才复测仍落在小模型上，建议继续等几天再试。"
-		case "recovered":
-			return AlertSimulated, "\n\n---\n> 🎉 **【已恢复正常·演练】当前账号已恢复为真实旗舰大模型！**（此前降智共持续 3 天 2 小时，现在可以放心使用了。）"
-		}
-	}
-
-	// 2. Real zero-token pure-code detection (supports both known & self-learned frontier models).
-	isFrontier := s.isFrontierModelLocked(model)
-	if !isFrontier && safetyBufferingEnabled && !IsExcludedNonFrontierModel(model) {
-		// Brand-new frontier model returning safety-buffering: true for the first time!
-		isFrontier = true
-	}
-	if !isFrontier {
+	s.classifyLocked(&rec)
+	if !rec.FrontierModel || rec.Verdict == VerdictUnsupportedEndpoint {
 		return AlertNone, ""
 	}
-	upHost := normalizeHost(upstreamHost)
-	if IsOpenAIAPIKeyHost(upHost) && !safetyBufferingEnabled {
+	acct := s.snapshot.Accounts[s.normalizeAccountKey(rec.AccountKey)]
+	if duplicateTurn(acct, rec, s.now()) {
 		return AlertNone, ""
 	}
-
-	// Case A: Healthy flagship turn (safety-buffering: true).
-	if safetyBufferingEnabled {
-		// Subcase A1: THIS specific account just RECOVERED from a confirmed downgrade!
-		if acct != nil && acct.DowngradeSince != "" {
-			durText := ""
-			if ts, err := time.Parse(time.RFC3339, acct.DowngradeSince); err == nil {
-				durText = fmt.Sprintf("（此前降智共持续 %s）", FormatHumanDuration(now.Sub(ts)))
-			}
-			return AlertRecovered, fmt.Sprintf(
-				"\n\n---\n> 🎉 **【已恢复正常】当前账号已恢复为真实旗舰大模型！**%s现在可以放心正常使用了。",
-				durText,
-			)
+	switch s.snapshot.PendingSimulation {
+	case "downgraded":
+		return AlertSimulated, "\n\n> ⚠️ **【信号提醒·演练】** 连续两轮缺少安全缓冲字段，无法据此确定实际模型。"
+	case "still":
+		return AlertSimulated, "\n\n> ⚠️ **【信号提醒·演练】** 仍未观察到安全缓冲字段。"
+	case "recovered":
+		return AlertSimulated, "\n\n> 🟢 **【信号恢复·演练】** 已重新观察到安全缓冲开启。"
+	}
+	prev := lastEvaluation(acct)
+	same := sameWindow(prev, rec, s.now())
+	switch rec.Verdict {
+	case VerdictNormal:
+		if same && acct.LastAlertKind == AlertMissing {
+			return AlertRecovered, "\n\n> 🟢 **【信号恢复】** 本次重新观察到安全缓冲开启。"
 		}
-		// Subcase A2: Fresh install one-time gentle activation greeting ("上岗报到").
 		if s.snapshot.WelcomePending {
-			return AlertWelcome, "\n\n> 🛡️ *Codex 降智检测已生效（当前为真实旗舰模型）。此后正常时将完全隐身，仅在降智或恢复时自动提醒。*"
+			return AlertWelcome, "\n\n> 🛡️ *Codex 降智检测已生效，已观察到安全缓冲信号。*"
 		}
-		// Normal healthy turn -> 100% silent, zero modification!
-		return AlertNone, ""
-	}
-
-	// Case B: Missing safety-buffering header on a frontier model.
-	relayVerified := s.snapshot.VerifiedUpstreams[upHost] || codexHeadersObserved || IsOfficialChatGPTHost(upHost)
-	if !metadataObserved || !relayVerified {
-		// Unverified relay: never false-alarm downgrade, but inform the user ONCE
-		// after 2 unverified turns so they don't get a false sense of security.
-		if upHost != "" && !s.snapshot.UnverifiedNoticedUpstreams[upHost] && acct != nil && acct.FrontierUnverifiedTurns >= 1 {
-			return AlertUnverifiedRelay, "\n\n---\n> ℹ️ **【降智检测提示】当前中转站未透传检测信号**，本插件暂时无法判断是否降智（并非降智，之后不再重复提示）。"
+	case VerdictModelMismatch:
+		if !same || acct.LastAlertKind != AlertModelMismatch {
+			return AlertModelMismatch, "\n\n> ⚠️ **【模型名称不一致】** 上游报告的模型与请求不同，请在检测看板核对路由和模型别名。"
 		}
-		return AlertNone, ""
-	}
-
-	// Compute projected consecutive misses for THIS account (respecting 24h TTL).
-	projectedMisses := 0
-	if acct != nil {
-		projectedMisses = acct.ConsecutiveMisses
-		if projectedMisses > 0 && acct.LastMissingAt != "" {
-			if lastT, err := time.Parse(time.RFC3339, acct.LastMissingAt); err == nil && now.Sub(lastT) > MissChainTTL {
-				projectedMisses = 0
-			}
+	case VerdictSuspect:
+		if same && acct.ConsecutiveMisses >= 1 && acct.LastAlertKind != AlertMissing {
+			return AlertMissing, "\n\n> ⚠️ **【信号提醒】** 连续多轮未收到安全缓冲字段，可能与路由或转发有关，尚不能确认模型切换。"
+		}
+	case VerdictUnverifiedRelay:
+		if same && prev.Verdict == VerdictUnverifiedRelay && !s.snapshot.UnverifiedNoticedUpstreams[normalizeHost(rec.Upstream)] {
+			return AlertUnverifiedRelay, "\n\n> ℹ️ **【检测信息不足】** 未收到可用的安全缓冲信息，暂时无法判断。"
 		}
 	}
-	projectedMisses++
-
-	// Case B1: Already known downgraded AND initial full alarm was already displayed ->
-	// show a compact 1-line red tag on subsequent final replies so the user never
-	// mistakenly assumes the account recovered.
-	if acct != nil && acct.DowngradeSince != "" && acct.LastAlertedAt != "" {
-		dur := "不到 1 分钟"
-		if ts, err := time.Parse(time.RFC3339, acct.DowngradeSince); err == nil {
-			dur = FormatHumanDuration(now.Sub(ts))
-		}
-		return AlertStillDown, fmt.Sprintf("\n\n> 🔴 *仍处于降智状态（已持续 %s）*", dur)
-	}
-
-	// Case B2: Newly confirmed downgrade (reaches 2 consecutive misses, or deferred from a tool-call turn)!
-	if projectedMisses >= 2 || (acct != nil && acct.DowngradeSince != "") {
-		sinceTime := now
-		if acct != nil && acct.DowngradeSince != "" {
-			if ts, err := time.Parse(time.RFC3339, acct.DowngradeSince); err == nil {
-				sinceTime = ts
-			}
-		}
-		return AlertDowngraded, fmt.Sprintf(
-			"\n\n---\n> 🚨 **【降智警报】当前账号已被偷偷切到小模型**（发现于 %s）。刚才这条回答未命中真实旗舰大模型，建议先换号或停用；过几天随便发一句会自动检测是否恢复。",
-			formatLocalShortTime(sinceTime),
-		)
-	}
-
-	// Case B3: Single miss on a relay pool ALREADY proven to mix healthy & downgraded accounts.
-	if acct != nil && acct.MixedPoolDetected {
-		return AlertMixedPoolMiss, "\n\n> ⚠️ *刚才这轮疑似命中了中转池里的降智号（多号混池中）*"
-	}
-
-	// Single 1st miss on a clean account -> wait for 2nd miss before alerting (zero false alarms).
 	return AlertNone, ""
-}
-
-// MarkAlertDisplayed records that an inline alert was visibly appended to an
-// assistant text reply (disarming one-shot simulation/welcome and updating anti-spam clock).
-func (s *StateStore) MarkAlertDisplayed(accountKey, upstreamHost string, kind AlertKind) {
-	if kind == AlertNone {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	nowStr := s.now().Format(time.RFC3339)
-	switch kind {
-	case AlertSimulated:
-		s.snapshot.PendingSimulation = ""
-		s.snapshot.UpdatedAt = nowStr
-	case AlertWelcome:
-		s.snapshot.WelcomePending = false
-		s.snapshot.UpdatedAt = nowStr
-	case AlertUnverifiedRelay:
-		if h := normalizeHost(upstreamHost); h != "" {
-			s.ensureMapsLocked()
-			s.snapshot.UnverifiedNoticedUpstreams[h] = true
-		}
-		s.snapshot.UpdatedAt = nowStr
-	default:
-		acct := s.getOrCreateAccountLocked(accountKey)
-		acct.LastAlertedAt = nowStr
-		acct.LastAlertKind = kind
-		s.syncTopLevelFromActiveLocked()
-	}
-	_ = s.persistLocked()
 }
 
 func (s *StateStore) Record(rec TurnRecord) StateSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.recordLocked(rec)
+	return s.cloneLocked()
+}
 
+// Commit the notice and the completed observation together. Concurrent replies
+// cannot claim the same one-shot notice. No network I/O runs under this lock.
+func (s *StateStore) finishReply(rec TurnRecord, canNotify bool) *turnAlertInjector {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var inj *turnAlertInjector
+	if canNotify {
+		kind, text := s.peekAlertLocked(rec)
+		inj = newTurnAlertInjector(kind, text)
+		rec.AlertKind = kind
+	}
+	s.recordLocked(rec)
+	return inj
+}
+
+func (s *StateStore) recordLocked(rec TurnRecord) {
 	if rec.Timestamp == "" {
 		rec.Timestamp = s.now().Format(time.RFC3339)
 	}
 	rec.AccountKey = s.normalizeAccountKey(rec.AccountKey)
 	s.ensureMapsLocked()
-
-	modelForCheck := rec.RequestedModel
-	if modelForCheck == "" {
-		modelForCheck = rec.ResponseModel
-	}
-	if rec.SafetyBufferingEnabled {
-		rec.CodexHeadersObserved = true
-		rec.MetadataObserved = true
-		if h := normalizeHost(rec.Upstream); h != "" {
-			s.snapshot.VerifiedUpstreams[h] = true
-		}
-		if modelForCheck != "" {
-			s.learnFrontierModelLocked(modelForCheck)
-		}
-	}
-
-	rec.FrontierModel = s.isFrontierModelLocked(modelForCheck)
-	upHost := normalizeHost(rec.Upstream)
-	relayVerified := s.snapshot.VerifiedUpstreams[upHost] || rec.CodexHeadersObserved || IsOfficialChatGPTHost(upHost)
-
-	switch {
-	case !rec.FrontierModel:
-		rec.Verdict = VerdictSkipped
-		if rec.Note == "" {
-			rec.Note = "系统辅助/小模型调用，不参与降智判断"
-		}
-	case IsOpenAIAPIKeyHost(upHost) && !rec.SafetyBufferingEnabled:
-		rec.Verdict = VerdictUnsupportedEndpoint
-		if rec.Note == "" {
-			rec.Note = "API Key 按量接口，不适用降智检测"
-		}
-	case rec.SafetyBufferingEnabled:
-		rec.Verdict = VerdictNormal
-		if rec.Note == "" {
-			rec.Note = "正常，使用的是真实旗舰大模型"
-		}
-	case !rec.MetadataObserved || !relayVerified:
-		rec.Verdict = VerdictUnverifiedRelay
-		if rec.Note == "" {
-			rec.Note = "中转站未透传检测信号，无法判断是否降智"
-		}
-	default:
-		rec.Verdict = VerdictDowngraded
-		if rec.Note == "" {
-			rec.Note = "疑似被偷偷切到小模型"
-		}
-	}
-
+	s.classifyLocked(&rec)
 	acct := s.getOrCreateAccountLocked(rec.AccountKey)
-	if upHost != "" {
-		acct.UpstreamHost = upHost
+	prev := lastEvaluation(acct)
+	at, _ := time.Parse(time.RFC3339, rec.Timestamp)
+	same := sameWindow(prev, rec, at)
+	if rec.FrontierModel && duplicateTurn(acct, rec, at) {
+		return
 	}
-	acct.RecentTurns = append(acct.RecentTurns, rec)
-	if len(acct.RecentTurns) > MaxRecordedTurns {
-		acct.RecentTurns = acct.RecentTurns[len(acct.RecentTurns)-MaxRecordedTurns:]
-	}
-	acct.UpdatedAt = rec.Timestamp
-	if rec.PlanType != "" {
-		acct.PlanType = rec.PlanType
-	}
-	if rec.Quota5hPercent != "" {
-		acct.Quota5hPercent = rec.Quota5hPercent
-	}
-	if rec.Quota7dPercent != "" {
-		acct.Quota7dPercent = rec.Quota7dPercent
-	}
-
-	s.snapshot.ActiveAccountKey = acct.AccountKey
-	s.snapshot.UpdatedAt = rec.Timestamp
-
-	if rec.FrontierModel && (rec.Verdict == VerdictNormal || rec.Verdict == VerdictDowngraded) {
+	if rec.FrontierModel {
+		acct.EffortIssue = ""
+		if rec.Verdict == VerdictSuspect && same && acct.ConsecutiveMisses >= 1 {
+			rec.Verdict = VerdictSignalMissing
+			rec.Note = "连续多轮缺少安全缓冲字段"
+		}
+		// Retain an alert only while its exact condition is uninterrupted.
+		continuing := (rec.Verdict == VerdictSignalMissing && acct.LastAlertKind == AlertMissing) ||
+			(rec.Verdict == VerdictModelMismatch && acct.LastAlertKind == AlertModelMismatch)
+		if !same || !continuing {
+			acct.LastAlertedAt, acct.LastAlertKind = "", AlertNone
+		}
+		if !same || rec.Verdict != VerdictNormal {
+			acct.RecoveredAt, acct.LastSignalMissingSince = "", ""
+		}
+		if rec.Verdict == VerdictNormal {
+			if same && acct.SignalMissingSince != "" {
+				acct.LastSignalMissingSince, acct.RecoveredAt = acct.SignalMissingSince, rec.Timestamp
+			}
+			s.learnFrontierModelLocked(firstNonEmpty(rec.RequestedModel, rec.ResponseModel))
+		}
+		if rec.Verdict != VerdictSignalMissing {
+			acct.SignalMissingSince = ""
+		} else if acct.SignalMissingSince == "" {
+			acct.SignalMissingSince = prev.Timestamp
+		}
 		acct.Retesting = false
 		acct.RetestRequestedAt = ""
 	}
 	switch rec.AlertKind {
 	case AlertSimulated:
 		s.snapshot.PendingSimulation = ""
-	case AlertWelcome:
+	case AlertWelcome, AlertRecovered:
 		s.snapshot.WelcomePending = false
 	case AlertUnverifiedRelay:
-		if upHost != "" {
-			s.snapshot.UnverifiedNoticedUpstreams[upHost] = true
-		}
-	case AlertDowngraded, AlertStillDown, AlertRecovered:
+		s.snapshot.UnverifiedNoticedUpstreams[normalizeHost(rec.Upstream)] = true
+	case AlertMissing, AlertModelMismatch:
 		acct.LastAlertedAt = rec.Timestamp
 		acct.LastAlertKind = rec.AlertKind
 	}
-
-	prevDowngradeSince := acct.DowngradeSince
-	s.recomputeAccountLocked(acct)
-
-	if acct.OverallVerdict == VerdictDowngraded {
-		if acct.DowngradeSince == "" {
-			acct.DowngradeSince = firstNonEmpty(acct.LastMissingAt, rec.Timestamp)
-		}
-		acct.RecoveredAt = ""
-		s.buildAccountSummaryLocked(acct)
-	} else if acct.OverallVerdict == VerdictNormal && prevDowngradeSince != "" {
-		acct.LastDowngradeSince = prevDowngradeSince
-		acct.RecoveredAt = firstNonEmpty(acct.LastNormalAt, rec.Timestamp)
-		acct.DowngradeSince = ""
-		acct.LastAlertedAt = ""
-		acct.LastAlertKind = AlertNone
-		s.buildAccountSummaryLocked(acct)
-	} else if acct.OverallVerdict == VerdictSuspect && prevDowngradeSince != "" {
-		acct.DowngradeSince = prevDowngradeSince
-		s.buildAccountSummaryLocked(acct)
+	acct.UpstreamHost = normalizeHost(rec.Upstream)
+	acct.RecentTurns = append(acct.RecentTurns, rec)
+	if len(acct.RecentTurns) > MaxRecordedTurns {
+		acct.RecentTurns = acct.RecentTurns[len(acct.RecentTurns)-MaxRecordedTurns:]
 	}
-
+	acct.UpdatedAt = rec.Timestamp
+	s.snapshot.ActiveAccountKey = acct.AccountKey
+	s.snapshot.UpdatedAt = rec.Timestamp
+	s.recomputeAccountLocked(acct)
 	s.syncTopLevelFromActiveLocked()
 	_ = s.persistLocked()
-	return s.cloneLocked()
 }
 
-// StartRetest prepares a fresh recovery check for the active account while
-// preserving DowngradeSince and VerifiedUpstreams so the user can check days later.
+// StartRetest starts a new evaluation window without deleting history.
 func (s *StateStore) StartRetest() StateSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	nowStr := s.now().Format(time.RFC3339)
 	acct := s.activeAccountLocked()
-	acct.RecentTurns = []TurnRecord{}
+	if n := len(acct.RecentTurns); n > 0 {
+		acct.RecentTurns[n-1].ResetAfter = true
+	}
+	acct.LastAlertedAt = ""
+	acct.LastAlertKind = AlertNone
+	acct.SignalMissingSince, acct.LastSignalMissingSince, acct.RecoveredAt = "", "", ""
+	acct.EffortIssue = ""
 	acct.Retesting = true
 	acct.RetestRequestedAt = nowStr
 	acct.UpdatedAt = nowStr
@@ -909,9 +816,9 @@ func (s *StateStore) Clear() StateSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	nowStr := s.now().Format(time.RFC3339)
-	s.snapshot.VerifiedUpstreams = map[string]bool{}
 	s.snapshot.UnverifiedNoticedUpstreams = map[string]bool{}
 	s.snapshot.PendingSimulation = ""
+	s.snapshot.LearnedFrontierModels = map[string]bool{}
 	s.snapshot.WelcomePending = false
 	s.snapshot.Accounts = map[string]*AccountState{
 		DefaultAccountKey: newEmptyAccountState(DefaultAccountKey, "账号 #1"),
@@ -940,6 +847,7 @@ func (s *StateStore) syncTopLevelFromActiveLocked() {
 	s.snapshot.AccountCount = len(s.snapshot.Accounts)
 	s.snapshot.OverallVerdict = acct.OverallVerdict
 	s.snapshot.OverallSummary = acct.OverallSummary
+	s.snapshot.EffortIssue = acct.EffortIssue
 	s.snapshot.ConsecutiveMisses = acct.ConsecutiveMisses
 	s.snapshot.TotalObservedTurns = acct.TotalObservedTurns
 	s.snapshot.FrontierTurns = acct.FrontierTurns
@@ -953,15 +861,14 @@ func (s *StateStore) syncTopLevelFromActiveLocked() {
 	s.snapshot.PlanType = acct.PlanType
 	s.snapshot.Quota5hPercent = acct.Quota5hPercent
 	s.snapshot.Quota7dPercent = acct.Quota7dPercent
-	s.snapshot.DowngradeSince = acct.DowngradeSince
+	s.snapshot.SignalMissingSince = acct.SignalMissingSince
 	s.snapshot.RecoveredAt = acct.RecoveredAt
-	s.snapshot.LastDowngradeSince = acct.LastDowngradeSince
+	s.snapshot.LastSignalMissingSince = acct.LastSignalMissingSince
 	s.snapshot.LastAlertedAt = acct.LastAlertedAt
 	s.snapshot.LastAlertKind = acct.LastAlertKind
 	s.snapshot.Retesting = acct.Retesting
 	s.snapshot.RetestRequestedAt = acct.RetestRequestedAt
-	s.snapshot.MixedPoolWarning = acct.MixedPoolWarning
-	s.snapshot.MixedPoolDetected = acct.MixedPoolDetected
+
 	s.snapshot.Stale = acct.Stale
 	s.snapshot.RecentTurns = acct.RecentTurns
 }
@@ -969,12 +876,6 @@ func (s *StateStore) syncTopLevelFromActiveLocked() {
 func (s *StateStore) cloneLocked() StateSnapshot {
 	cp := s.snapshot
 	cp.RecentTurns = append([]TurnRecord(nil), s.snapshot.RecentTurns...)
-	if s.snapshot.VerifiedUpstreams != nil {
-		cp.VerifiedUpstreams = make(map[string]bool, len(s.snapshot.VerifiedUpstreams))
-		for k, v := range s.snapshot.VerifiedUpstreams {
-			cp.VerifiedUpstreams[k] = v
-		}
-	}
 	if s.snapshot.UnverifiedNoticedUpstreams != nil {
 		cp.UnverifiedNoticedUpstreams = make(map[string]bool, len(s.snapshot.UnverifiedNoticedUpstreams))
 		for k, v := range s.snapshot.UnverifiedNoticedUpstreams {
@@ -1011,19 +912,7 @@ func (s *StateStore) recomputeAllAccountsLocked() {
 
 func (s *StateStore) recomputeAccountStaleLocked(acct *AccountState) {
 	acct.Stale = false
-	if acct.FrontierTurns == 0 {
-		return
-	}
 	lastTS := acct.LastCheckedAt
-	if lastTS == "" {
-		lastTS = acct.LastNormalAt
-		if acct.LastMissingAt > lastTS {
-			lastTS = acct.LastMissingAt
-		}
-	}
-	if lastTS == "" {
-		return
-	}
 	if ts, err := time.Parse(time.RFC3339, lastTS); err == nil {
 		if s.now().Sub(ts) > StaleAfter {
 			acct.Stale = true
@@ -1032,30 +921,15 @@ func (s *StateStore) recomputeAccountStaleLocked(acct *AccountState) {
 }
 
 func (s *StateStore) recomputeAccountLocked(acct *AccountState) {
-	s.ensureMapsLocked()
 	acct.TotalObservedTurns = len(acct.RecentTurns)
-	acct.FrontierTurns = 0
-	acct.FrontierNormalTurns = 0
-	acct.FrontierMissingTurns = 0
-	acct.FrontierUnverifiedTurns = 0
+	acct.FrontierTurns, acct.FrontierNormalTurns, acct.FrontierMissingTurns, acct.FrontierUnverifiedTurns = 0, 0, 0, 0
 	acct.ConsecutiveMisses = 0
-	acct.LastNormalAt = ""
-	acct.LastMissingAt = ""
-	acct.LastCheckedAt = ""
-	acct.LastModel = ""
-	acct.MixedPoolWarning = ""
-	acct.MixedPoolDetected = false
-	acct.Stale = false
+	acct.LastNormalAt, acct.LastMissingAt, acct.LastCheckedAt, acct.LastModel = "", "", "", ""
 
-	for _, t := range acct.RecentTurns {
-		if t.SafetyBufferingEnabled {
-			if h := normalizeHost(t.Upstream); h != "" {
-				s.snapshot.VerifiedUpstreams[h] = true
-			}
-			if m := firstNonEmpty(t.RequestedModel, t.ResponseModel); m != "" {
-				s.learnFrontierModelLocked(m)
-			}
-		}
+	acct.OverallVerdict = VerdictNoData
+	var prev *TurnRecord
+	for i := range acct.RecentTurns {
+		t := &acct.RecentTurns[i]
 		if t.PlanType != "" {
 			acct.PlanType = t.PlanType
 		}
@@ -1065,150 +939,68 @@ func (s *StateStore) recomputeAccountLocked(acct *AccountState) {
 		if t.Quota7dPercent != "" {
 			acct.Quota7dPercent = t.Quota7dPercent
 		}
-	}
-
-	var lastMissTime time.Time
-	var unsupportedEndpointTurns int
-	type recentFrontierOutcome struct {
-		normal bool
-	}
-	recentEvaluated := make([]recentFrontierOutcome, 0, 12)
-
-	for _, t := range acct.RecentTurns {
-		if !t.FrontierModel {
+		if t.ResetAfter {
+			prev = nil
+			acct.OverallVerdict = VerdictNoData
+			acct.LastCheckedAt, acct.LastModel, acct.LastNormalAt, acct.LastMissingAt = "", "", "", ""
+			acct.FrontierTurns, acct.FrontierNormalTurns, acct.FrontierMissingTurns, acct.FrontierUnverifiedTurns = 0, 0, 0, 0
+			acct.ConsecutiveMisses = 0
 			continue
 		}
-		if t.RequestedModel != "" {
-			acct.LastModel = t.RequestedModel
-		} else if t.ResponseModel != "" {
-			acct.LastModel = t.ResponseModel
-		}
-		upHost := normalizeHost(t.Upstream)
-		if IsOpenAIAPIKeyHost(upHost) && !t.SafetyBufferingEnabled {
-			unsupportedEndpointTurns++
-			acct.LastCheckedAt = t.Timestamp
+		if !t.FrontierModel || t.Verdict == VerdictSkipped {
 			continue
 		}
-		if t.Verdict == VerdictUnverifiedRelay || !t.MetadataObserved {
-			acct.FrontierUnverifiedTurns++
-			acct.LastCheckedAt = t.Timestamp
-			continue
+		stamp, _ := time.Parse(time.RFC3339, t.Timestamp)
+		if !sameWindow(prev, *t, stamp) {
+			acct.ConsecutiveMisses = 0
 		}
-
-		acct.FrontierTurns++
+		prev = t
+		acct.LastModel = firstNonEmpty(t.RequestedModel, t.ResponseModel)
 		acct.LastCheckedAt = t.Timestamp
-		if t.SafetyBufferingEnabled {
+		acct.OverallVerdict = t.Verdict
+		switch t.Verdict {
+		case VerdictSuspect, VerdictSignalMissing:
+			acct.FrontierTurns++
+			acct.FrontierMissingTurns++
+			acct.ConsecutiveMisses++
+			acct.LastMissingAt = t.Timestamp
+		case VerdictNormal:
+			acct.FrontierTurns++
 			acct.FrontierNormalTurns++
 			acct.ConsecutiveMisses = 0
-			lastMissTime = time.Time{}
 			acct.LastNormalAt = t.Timestamp
-			recentEvaluated = append(recentEvaluated, recentFrontierOutcome{normal: true})
-		} else {
-			acct.FrontierMissingTurns++
-			turnTime, parseErr := time.Parse(time.RFC3339, t.Timestamp)
-			if parseErr == nil && !lastMissTime.IsZero() && turnTime.Sub(lastMissTime) > MissChainTTL {
-				acct.ConsecutiveMisses = 1
-			} else {
-				acct.ConsecutiveMisses++
-			}
-			if parseErr == nil {
-				lastMissTime = turnTime
-			}
-			acct.LastMissingAt = t.Timestamp
-			recentEvaluated = append(recentEvaluated, recentFrontierOutcome{normal: false})
-		}
-	}
-
-	if len(recentEvaluated) >= 2 {
-		window := recentEvaluated
-		if len(window) > 10 {
-			window = window[len(window)-10:]
-		}
-		hasNormal, hasMiss := false, false
-		for _, o := range window {
-			if o.normal {
-				hasNormal = true
-			} else {
-				hasMiss = true
-			}
-		}
-		if hasNormal && hasMiss {
-			acct.MixedPoolDetected = true
-			if acct.ConsecutiveMisses == 0 {
-				acct.MixedPoolWarning = "你连的可能是多号中转池：刚才正常，但最近几次里夹杂过降智号。"
+		default:
+			acct.ConsecutiveMisses = 0
+			if t.Verdict != VerdictUnsupportedEndpoint {
+				acct.FrontierUnverifiedTurns++
 			}
 		}
 	}
-
-	switch {
-	case acct.FrontierTurns == 0 && unsupportedEndpointTurns > 0:
-		acct.OverallVerdict = VerdictUnsupportedEndpoint
-	case acct.FrontierTurns == 0 && acct.FrontierUnverifiedTurns > 0:
-		acct.OverallVerdict = VerdictUnverifiedRelay
-	case acct.FrontierTurns == 0:
-		acct.OverallVerdict = VerdictNoData
-	case acct.ConsecutiveMisses == 0:
-		acct.OverallVerdict = VerdictNormal
-	case acct.ConsecutiveMisses == 1:
-		acct.OverallVerdict = VerdictSuspect
-	default:
-		acct.OverallVerdict = VerdictDowngraded
-	}
-
 	s.recomputeAccountStaleLocked(acct)
 	s.buildAccountSummaryLocked(acct)
 }
 
 func (s *StateStore) buildAccountSummaryLocked(acct *AccountState) {
-	now := s.now()
-
 	switch acct.OverallVerdict {
 	case VerdictUnsupportedEndpoint:
-		acct.OverallSummary = "当前是按量付费 API Key 接口（api.openai.com），不存在 ChatGPT 账号降智问题，无需检测。"
+		acct.OverallSummary = "当前使用官方按量 API，不能用 ChatGPT 安全缓冲字段判断模型。"
 	case VerdictUnverifiedRelay:
-		acct.OverallSummary = "你连的中转站过滤掉了检测信号，所以暂时没法判断是否降智（不是说你降智了）。"
+		acct.OverallSummary = "本次缺少可用的元数据，无法区分字段未透传、无效或协议差异。请查看技术详情。"
+	case VerdictDisabled:
+		acct.OverallSummary = "服务端明确返回 false。关闭安全缓冲不代表模型发生切换。"
+	case VerdictModelMismatch:
+		acct.OverallSummary = "服务端报告的模型名称与请求不一致，可能是别名、路由或模型切换，请核对技术详情。"
 	case VerdictNoData:
-		if acct.Retesting && acct.DowngradeSince != "" {
-			dur := ""
-			if ts, err := time.Parse(time.RFC3339, acct.DowngradeSince); err == nil {
-				dur = "（已降智 " + FormatHumanDuration(now.Sub(ts)) + "）"
-			}
-			acct.OverallSummary = "正在等待复测" + dur + "：去 Codex 随便发一句话，回复末尾会自动提示有没有恢复。"
-		} else if acct.Retesting {
-			acct.OverallSummary = "正在等待重新检测：去 Codex 随便发一句话即可。"
-		} else {
-			acct.OverallSummary = "还没有检测记录。平时正常用 Codex 就行，正常时完全隐身，一降智会自动在回复底部报警。"
-		}
+		acct.OverallSummary = "等待下一次正常对话。检测不会额外发送模型请求。"
 	case VerdictNormal:
-		if acct.RecoveredAt != "" && acct.LastDowngradeSince != "" {
-			durText := ""
-			tStart, err1 := time.Parse(time.RFC3339, acct.LastDowngradeSince)
-			tEnd, err2 := time.Parse(time.RFC3339, acct.RecoveredAt)
-			if err1 == nil && err2 == nil && tEnd.After(tStart) {
-				durText = "（此前降智持续了 " + FormatHumanDuration(tEnd.Sub(tStart)) + "）"
-			}
-			acct.OverallSummary = "已恢复正常！" + durText + "现在用的是真实的旗舰大模型，放心使用。"
-		} else {
-			acct.OverallSummary = "当前没有降智，正在使用真实的旗舰大模型，可以放心用。"
-		}
+		acct.OverallSummary = "本次观察到安全缓冲开启。该字段不能单独证明实际模型身份。"
 	case VerdictSuspect:
-		if acct.DowngradeSince != "" {
-			dur := ""
-			if ts, err := time.Parse(time.RFC3339, acct.DowngradeSince); err == nil {
-				dur = "（自首次发现起已持续 " + FormatHumanDuration(now.Sub(ts)) + "）"
-			}
-			acct.OverallSummary = "刚刚复测仍异常，大概率还没恢复" + dur + "，再聊一句即可最终确认。"
-		} else {
-			acct.OverallSummary = "刚刚有 1 次疑似降智，请再跟 Codex 聊一句即可确认。"
-		}
-	case VerdictDowngraded:
-		dur := ""
-		if acct.DowngradeSince != "" {
-			if ts, err := time.Parse(time.RFC3339, acct.DowngradeSince); err == nil {
-				dur = "已持续 " + FormatHumanDuration(now.Sub(ts)) + "。"
-			}
-		}
-		acct.OverallSummary = "确认已被降智（被偷偷切到小模型了）。" + dur + "建议先停用此号，过几天随便发一句会自动提示有没有恢复。"
+		acct.OverallSummary = "本次缺少安全缓冲字段。等待同一模型和传输方式的下一轮有效记录。"
+	case VerdictSignalMissing:
+		acct.OverallSummary = fmt.Sprintf("最近连续 %d 轮未观察到安全缓冲字段。可能存在路由变化或字段过滤，无法据此确认切换到了小模型。", acct.ConsecutiveMisses)
+	}
+	if acct.Stale {
+		acct.OverallSummary = "记录已超过 24 小时，请等待新对话，以下仅为历史结果。" + acct.OverallSummary
 	}
 }
 

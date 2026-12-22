@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	appVersion        = "1.5.1"
+	appVersion        = "1.6.0"
 	defaultListenAddr = "127.0.0.1:18765"
 	officialUpstream  = "https://chatgpt.com/backend-api/codex"
 	openAIAPIUpstream = "https://api.openai.com/v1"
@@ -109,7 +109,7 @@ func saveWatchConfig(codexHome string, cfg watchConfig) error {
 func main() {
 	if len(os.Args) < 2 {
 		home := defaultCodexHome()
-		if _, err := os.Stat(filepath.Join(watchDir(home), "config.json")); err == nil {
+		if _, err := os.Stat(filepath.Join(watchDir(home), "config.json")); err == nil && !needsUpgrade(home) {
 			if uiErr := runUI(nil); uiErr != nil {
 				fmt.Fprintf(os.Stderr, "打开状态看板失败: %v\n", uiErr)
 				pauseIfStandaloneConsole()
@@ -175,7 +175,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Fprintf(os.Stderr, `codex-downgrade-watch v%s — 纯代码零消耗 Codex 降智自动报警插件
+	fmt.Fprintf(os.Stderr, `codex-downgrade-watch v%s — Codex 降智检测 · 被动观察响应信号
 
 用法:
   codex-downgrade-watch wizard    # 交互式一键安装向导（双击 exe 自动进入）
@@ -303,17 +303,46 @@ func runProxy(args []string) error {
 	return srv.Serve(ln)
 }
 
-func proxyAlreadyAlive(listenAddr string) bool {
+type proxyHealth struct {
+	OK       bool   `json:"ok"`
+	Version  string `json:"app_version"`
+	PID      int    `json:"pid"`
+	Upstream string `json:"upstream"`
+	Verdict  string `json:"overall_verdict"`
+}
+
+func (h proxyHealth) matches(cfg watchConfig) bool {
+	return h.Version == appVersion && strings.TrimRight(h.Upstream, "/") == strings.TrimRight(cfg.UpstreamURL, "/")
+}
+
+func readProxyHealth(listenAddr string) (proxyHealth, bool) {
+	var h proxyHealth
 	if strings.TrimSpace(listenAddr) == "" {
-		return false
+		return h, false
 	}
-	client := &http.Client{Timeout: 800 * time.Millisecond}
+	client := &http.Client{Timeout: 800 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Get("http://" + listenAddr + observer.ControlPrefix + "health")
 	if err != nil {
-		return false
+		return h, false
 	}
-	_ = resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	defer resp.Body.Close()
+	ok := resp.StatusCode == http.StatusOK && json.NewDecoder(io.LimitReader(resp.Body, 16384)).Decode(&h) == nil &&
+		h.OK && h.Version != "" && h.Upstream != "" && h.Verdict != ""
+	return h, ok
+}
+
+func proxyAlreadyAlive(listenAddr string) bool {
+	_, ok := readProxyHealth(listenAddr)
+	return ok
+}
+
+func needsUpgrade(home string) bool {
+	file := filepath.Join(watchDir(home), "marketplace", "plugins", pluginName, ".codex-plugin", "plugin.json")
+	b, err := os.ReadFile(file)
+	var manifest struct {
+		Version string `json:"version"`
+	}
+	return err != nil || json.Unmarshal(b, &manifest) != nil || compareSemver(manifest.Version, appVersion) < 0
 }
 
 func runMCP(args []string) error {
@@ -446,6 +475,27 @@ func formatLocalTime(iso string) string {
 	return lt.Format("01-02 15:04")
 }
 
+func verdictLabel(v observer.Verdict) string {
+	switch v {
+	case observer.VerdictNormal:
+		return "已观察到安全缓冲开启"
+	case observer.VerdictSuspect:
+		return "单轮缺失，待观察"
+	case observer.VerdictSignalMissing:
+		return "连续缺少安全缓冲字段"
+	case observer.VerdictDisabled:
+		return "安全缓冲关闭（false）"
+	case observer.VerdictModelMismatch:
+		return "模型名称不一致"
+	case observer.VerdictUnverifiedRelay:
+		return "检测信息不足"
+	case observer.VerdictUnsupportedEndpoint:
+		return "官方 API 不适用"
+	default:
+		return "还没有检测记录"
+	}
+}
+
 func runStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	codexHome := fs.String("codex-home", defaultCodexHome(), "Codex home directory")
@@ -475,7 +525,7 @@ func runStatus(args []string) error {
 				ListenAddr:     cfg.ListenAddr,
 				UpstreamURL:    cfg.UpstreamURL,
 				OverallVerdict: observer.VerdictNoData,
-				OverallSummary: "还没有检测记录。正常跟 Codex 聊一句话，这里就会自动告诉你有没有降智。",
+				OverallSummary: "等待下一次正常对话。",
 				RecentTurns:    []observer.TurnRecord{},
 			}
 		}
@@ -488,28 +538,20 @@ func runStatus(args []string) error {
 		return enc.Encode(snap)
 	}
 
-	headline := "还没有检测记录"
-	switch snap.OverallVerdict {
-	case observer.VerdictNormal:
-		if snap.RecoveredAt != "" {
-			headline = "🎉 已恢复正常！"
-		} else {
-			headline = "✅ 没有降智，正常使用中"
-		}
-	case observer.VerdictSuspect:
-		headline = "⚠️ 疑似降智，请再聊 1 句确认"
-	case observer.VerdictDowngraded:
-		headline = "🚨 已被降智（偷偷切到小模型了）"
-	case observer.VerdictUnverifiedRelay:
-		headline = "❓ 当前中转站不支持检测"
-	case observer.VerdictUnsupportedEndpoint:
-		headline = "ℹ️ API Key 模式无需检测"
-	default:
-		if snap.Retesting {
-			headline = "🔍 等待复测中…"
-		}
+	headline := verdictLabel(snap.OverallVerdict)
+	switch {
+	case snap.Version > 0 && snap.Version < 6:
+		headline = "旧版记录不参与新版判断，请更新并重启代理"
+		snap.OverallSummary = ""
+		snap.RecentTurns = nil
+	case snap.EffortIssue != "":
+		headline = "推理参数不兼容"
+		snap.OverallSummary = snap.EffortIssue
+	case snap.Retesting:
+		headline = "等待复测"
+	case snap.Stale || !proxyAlive:
+		headline = "历史记录 · " + headline
 	}
-
 	fmt.Printf("%s\n", headline)
 	fmt.Printf("  %s\n", snap.OverallSummary)
 	if snap.LastCheckedAt != "" {
@@ -538,19 +580,8 @@ func runStatus(args []string) error {
 	if snap.InlineAlertsDisabled {
 		fmt.Printf("  提醒开关: 🔇 已静音（后台仍在检测；运行 `codex-downgrade-watch alerts on` 恢复提醒）\n")
 	}
-	if snap.DowngradeSince != "" && snap.OverallVerdict != observer.VerdictNormal {
-		if ts, err := time.Parse(time.RFC3339, snap.DowngradeSince); err == nil {
-			fmt.Printf("  已降智:   %s（自 %s 起）\n", observer.FormatHumanDuration(time.Since(ts)), formatLocalTime(snap.DowngradeSince))
-		}
-	}
 	if snap.RecoveredAt != "" && snap.OverallVerdict == observer.VerdictNormal {
-		fmt.Printf("  恢复时间: %s\n", formatLocalTime(snap.RecoveredAt))
-	}
-	if snap.MixedPoolWarning != "" {
-		fmt.Printf("  提示:     %s\n", snap.MixedPoolWarning)
-	}
-	if snap.Stale && snap.OverallVerdict != observer.VerdictNoData {
-		fmt.Printf("  提示:     上次检测已是 24 小时前，发一句对话即可看今天是否恢复。\n")
+		fmt.Printf("  信号恢复: %s\n", formatLocalTime(snap.RecoveredAt))
 	}
 	if !proxyAlive {
 		fmt.Printf("  注意:     本地监听代理当前未运行（可运行 `codex-downgrade-watch daemon start`）。\n")
@@ -558,7 +589,7 @@ func runStatus(args []string) error {
 	fmt.Printf("  网页看板: http://%s%sstatus\n", snap.ListenAddr, observer.ControlPrefix)
 
 	if *verbose {
-		fmt.Printf("\n[技术详情] 上游: %s · 前沿回合 %d（正常 %d / 缺失 %d / 连续缺失 %d / 未透传 %d）\n",
+		fmt.Printf("\n[技术详情] 上游: %s · 可比较 %d 轮（开启 %d / 缺失 %d / 连续缺失 %d） · 其他 %d\n",
 			snap.UpstreamURL, snap.FrontierTurns, snap.FrontierNormalTurns, snap.FrontierMissingTurns, snap.ConsecutiveMisses, snap.FrontierUnverifiedTurns)
 		start := 0
 		if *limit > 0 && len(snap.RecentTurns) > *limit {
@@ -566,20 +597,8 @@ func runStatus(args []string) error {
 		}
 		for i := len(snap.RecentTurns) - 1; i >= start; i-- {
 			t := snap.RecentTurns[i]
-			sb := "缺失"
-			if !t.MetadataObserved {
-				sb = "无元数据"
-			} else if t.SafetyBufferingEnabled {
-				sb = "true"
-			} else if t.Verdict == observer.VerdictUnverifiedRelay {
-				sb = "未透传"
-			}
-			m := t.RequestedModel
-			if m == "" {
-				m = t.ResponseModel
-			}
-			fmt.Printf("  [%s] %-9s %-18s safety_buf=%-4s faster=%-10s out=%-4d rsn=%-4d -> %s\n",
-				formatLocalTime(t.Timestamp), t.Transport, m, sb, t.FasterModel, t.OutputTokens, t.ReasoningTokens, t.Verdict)
+			fmt.Printf("  [%s] %s request=%s effort=%s response=%s server=%s safety_buf=%s frames=%d values=%d ignored=%d turn_state=%t faster=%s out=%d rsn=%d -> %s %s\n",
+				formatLocalTime(t.Timestamp), t.Transport, t.RequestedModel, t.ReasoningEffort, t.ResponseModel, t.ServerModel, t.Signal, t.MetadataFrames, t.SignalValues, t.UnrelatedFrames, t.TurnStateObserved, t.FasterModel, t.OutputTokens, t.ReasoningTokens, t.Verdict, t.Note)
 		}
 		return nil
 	}
@@ -605,17 +624,7 @@ func runStatus(args []string) error {
 		if m == "" {
 			m = t.ResponseModel
 		}
-		badge := "未知"
-		switch t.Verdict {
-		case observer.VerdictNormal:
-			badge = "✅ 正常"
-		case observer.VerdictDowngraded:
-			badge = "❌ 降智"
-		case observer.VerdictUnverifiedRelay:
-			badge = "❓ 中转不支持"
-		case observer.VerdictUnsupportedEndpoint:
-			badge = "ℹ️ API Key 不适用"
-		}
+		badge := verdictLabel(t.Verdict)
 		fmt.Printf("  %-12s  %-16s  %s\n", formatLocalTime(t.Timestamp), m, badge)
 	}
 	return nil
@@ -657,7 +666,7 @@ func runAlerts(args []string) error {
 		if err == nil && snap != nil && snap.InlineAlertsDisabled {
 			fmt.Println("对话内自动提醒: 🔇 已静音（后台仍正常检测，仅不向回复末尾插字）")
 		} else {
-			fmt.Println("对话内自动提醒: 🔔 已开启（正常隐身，降智/恢复自动在回复底部提醒）")
+			fmt.Println("对话内自动提醒: 🔔 已开启（监测信号变化）")
 		}
 		return nil
 	}
@@ -694,7 +703,7 @@ func runAlerts(args []string) error {
 
 func printAlertsMsg(enabled bool) {
 	if enabled {
-		fmt.Println("🔔 已开启 Codex 对话内自动提醒（正常隐身，降智/恢复自动报警）。")
+		fmt.Println("🔔 已开启 Codex 对话内自动提醒（监测信号变化）。")
 	} else {
 		fmt.Println("🔇 已静音 Codex 对话内提醒（后台仍零消耗检测，可随时在看板或用 `alerts on` 恢复）。")
 	}
@@ -709,7 +718,7 @@ func runRetest(args []string) error {
 	if resp, err := client.Post("http://"+cfg.ListenAddr+observer.ControlPrefix+"retest", "application/json", nil); err == nil {
 		_ = resp.Body.Close()
 		if resp.StatusCode == http.StatusOK {
-			fmt.Println("已进入复测模式：现在去 Codex 正常发一句话，就会自动告诉你有没有恢复。")
+			fmt.Println("已开始新一轮观测，原有记录保留。")
 			return nil
 		}
 	}
@@ -718,7 +727,7 @@ func runRetest(args []string) error {
 		return err
 	}
 	st.StartRetest()
-	fmt.Println("已进入复测模式：现在去 Codex 正常发一句话，就会自动告诉你有没有恢复。")
+	fmt.Println("已开始新一轮观测，原有记录保留。")
 	return nil
 }
 
@@ -733,33 +742,31 @@ func runSimulate(args []string) error {
 
 	cfg := loadWatchConfig(*codexHome)
 	client := &http.Client{Timeout: 2 * time.Second}
-	if resp, err := client.Post("http://"+cfg.ListenAddr+observer.ControlPrefix+"simulate?mode="+url.QueryEscape(mode), "application/json", nil); err == nil {
-		_ = resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			printSimulateMsg(mode)
-			return nil
+	var snap observer.StateSnapshot
+	resp, err := client.Post("http://"+cfg.ListenAddr+observer.ControlPrefix+"simulate?mode="+url.QueryEscape(mode), "application/json", nil)
+	if err == nil {
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&snap) != nil {
+			return fmt.Errorf("本地代理未确认演练状态")
 		}
+	} else {
+		st, err := observer.NewStateStore(cfg.StatePath, cfg.ListenAddr, cfg.UpstreamURL)
+		if err != nil {
+			return err
+		}
+		snap = st.SetSimulation(mode)
 	}
-	st, err := observer.NewStateStore(cfg.StatePath, cfg.ListenAddr, cfg.UpstreamURL)
-	if err != nil {
-		return err
-	}
-	st.SetSimulation(mode)
-	printSimulateMsg(mode)
-	return nil
-}
-
-func printSimulateMsg(mode string) {
-	switch mode {
-	case "downgrade", "downgraded":
-		fmt.Println("已武装一次【降智警报演练】：现在在 Codex 里发任意一句对话，回复末尾就会自动亮起降智警报（触发一次后自动解除，不污染真实记录）。")
-	case "still", "still_downgraded":
-		fmt.Println("已武装一次【3天未恢复演练】：现在在 Codex 里发任意一句对话，回复末尾就会自动显示仍未恢复提醒。")
-	case "recover", "recovered":
-		fmt.Println("已武装一次【恢复喜报演练】：现在在 Codex 里发任意一句对话，回复末尾就会自动显示恢复正常喜报。")
-	default:
+	switch {
+	case mode == "off":
 		fmt.Println("已关闭演练模式。")
+	case snap.InlineAlertsDisabled:
+		return fmt.Errorf("当前已静音，未安排演练")
+	case snap.PendingSimulation == "":
+		return fmt.Errorf("无法设置演练，请检查参数")
+	default:
+		fmt.Println("下一条适合显示提醒的文本回复将演练一次信号提示。")
 	}
+	return nil
 }
 
 func runClear(args []string) error {
@@ -785,9 +792,6 @@ func runClear(args []string) error {
 }
 
 func pickListenAddr(preferred string) (string, bool) {
-	if proxyAlreadyAlive(preferred) {
-		return preferred, false
-	}
 	if ln, err := net.Listen("tcp", preferred); err == nil {
 		_ = ln.Close()
 		return preferred, false
@@ -828,6 +832,22 @@ func isUnderTempDir(dir string) bool {
 	return a == t || strings.HasPrefix(a, t+string(filepath.Separator))
 }
 
+// Restore only a route still owned by this installation. A user may have
+// edited base_url manually, changed providers or switched login type since.
+func restoreManagedRoute(raw string, cfg watchConfig) string {
+	local := localProxyURLForUpstream(cfg.ListenAddr, cfg.UpstreamURL)
+	if cfg.ModifiedOfficial && detectTopLevelString(raw, "openai_base_url") == local {
+		if cfg.OriginalOpenAIBaseURL == "" {
+			return removeTopLevelKey(raw, "openai_base_url")
+		}
+		return setTopLevelString(raw, "openai_base_url", cfg.OriginalOpenAIBaseURL)
+	}
+	if cfg.ProviderName != "" && !strings.EqualFold(cfg.ProviderName, "openai") && cfg.OriginalBaseURL != "" && detectProviderBaseURL(raw, cfg.ProviderName) == local {
+		return rewriteProviderBaseURL(raw, cfg.ProviderName, cfg.OriginalBaseURL)
+	}
+	return raw
+}
+
 func runInstall(args []string) error {
 	fs := flag.NewFlagSet("install", flag.ExitOnError)
 	codexHome := fs.String("codex-home", defaultCodexHome(), "Codex home directory")
@@ -848,11 +868,25 @@ func runInstall(args []string) error {
 	home := *codexHome
 	wDir := watchDir(home)
 	existingCfg := loadWatchConfig(home)
+	configPath := filepath.Join(wDir, "config.json")
+	oldConfig, readErr := os.ReadFile(configPath)
+	existing := readErr == nil
+	if readErr != nil && !os.IsNotExist(readErr) {
+		return readErr
+	}
+	if existing && !json.Valid(oldConfig) {
+		return fmt.Errorf("无法读取原代理配置，请检查 %s", configPath)
+	}
+	var oldHealth proxyHealth
+	var running bool
+	if existing {
+		oldHealth, running = readProxyHealth(existingCfg.ListenAddr)
+	}
 
 	listenAddr := *listen
 	portShifted := false
 	if !explicit["listen"] {
-		if existingCfg.ListenAddr != "" && existingCfg.ListenAddr != defaultListenAddr {
+		if existing {
 			listenAddr = existingCfg.ListenAddr
 		} else {
 			listenAddr, portShifted = pickListenAddr(defaultListenAddr)
@@ -863,6 +897,102 @@ func runInstall(args []string) error {
 		return err
 	}
 
+	if !running || listenAddr != existingCfg.ListenAddr {
+		ln, err := net.Listen("tcp", listenAddr)
+		if err != nil {
+			return fmt.Errorf("监听地址 %s 不可用，代理配置未修改: %w", listenAddr, err)
+		}
+		_ = ln.Close()
+	}
+	// Read existing config.toml cleanly without ever touching auth.json.
+	cfgPath := filepath.Join(home, "config.toml")
+	rawTomlBytes, err := os.ReadFile(cfgPath)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	rawToml := string(rawTomlBytes)
+	if len(rawTomlBytes) > 0 {
+		bakPath := cfgPath + ".bak-downgrade-watch-" + time.Now().Format("20060102-150405.000000000")
+		if err := os.WriteFile(bakPath, rawTomlBytes, 0o600); err != nil {
+			return err
+		}
+		rotateConfigBackups(home, 3)
+	}
+
+	activeProvider := detectTopLevelString(rawToml, "model_provider")
+	provider := activeProvider
+	if provider == "" || strings.EqualFold(provider, "openai") {
+		provider = "openai"
+	}
+	if existing && existingCfg.ProviderName != provider && !*noRoute {
+		rawToml = restoreManagedRoute(rawToml, existingCfg)
+		existingCfg.OriginalBaseURL, existingCfg.OriginalOpenAIBaseURL = "", ""
+	}
+	local := localProxyURLForUpstream(existingCfg.ListenAddr, existingCfg.UpstreamURL)
+	curTopOpenAIBase := detectTopLevelString(rawToml, "openai_base_url")
+	targetUpstream := resolveUpstreamPreset(*upstream)
+	origBaseURL := existingCfg.OriginalBaseURL
+	origOpenAIBaseURL := existingCfg.OriginalOpenAIBaseURL
+	providerName := existingCfg.ProviderName
+	modifiedOfficial := existingCfg.ModifiedOfficial
+
+	isCustomProvider := activeProvider != "" && !strings.EqualFold(activeProvider, "openai")
+
+	if strings.EqualFold(*upstream, "auto") {
+		if isCustomProvider {
+			curBase := detectProviderBaseURL(rawToml, activeProvider)
+			if curBase != "" && !isLocalhostURL(curBase) {
+				targetUpstream = curBase
+				origBaseURL = curBase
+				providerName = activeProvider
+			} else if existing && existingCfg.ProviderName == activeProvider && curBase == local {
+				targetUpstream = existingCfg.UpstreamURL
+				providerName = activeProvider
+			} else {
+				return fmt.Errorf("provider %q has no non-local upstream base_url in config.toml; pass --upstream https://...", activeProvider)
+			}
+		} else {
+			providerName = "openai"
+			if curTopOpenAIBase != "" && !isLocalhostURL(curTopOpenAIBase) {
+				targetUpstream = curTopOpenAIBase
+				origOpenAIBaseURL = curTopOpenAIBase
+			} else if existing && existingCfg.ModifiedOfficial && curTopOpenAIBase == local {
+				targetUpstream = existingCfg.UpstreamURL
+			} else if curTopOpenAIBase != "" {
+				return fmt.Errorf("已配置其他本地上游，请通过 --upstream 指定真实地址")
+			} else {
+				origOpenAIBaseURL = ""
+				targetUpstream = officialUpstream
+			}
+		}
+	} else {
+		if isCustomProvider {
+			providerName = activeProvider
+			if curBase := detectProviderBaseURL(rawToml, activeProvider); curBase != "" && !isLocalhostURL(curBase) {
+				origBaseURL = curBase
+			}
+		} else {
+			providerName = "openai"
+			if curTopOpenAIBase != "" && !isLocalhostURL(curTopOpenAIBase) {
+				origOpenAIBaseURL = curTopOpenAIBase
+			}
+		}
+	}
+
+	if isLocalhostURL(targetUpstream) {
+		return fmt.Errorf("拒绝将上游设为本地回环地址 %q（避免代理自循环），请显式传 --upstream official 或真实上游 URL", targetUpstream)
+	}
+
+	u, parseErr := url.Parse(targetUpstream)
+	if parseErr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return fmt.Errorf("上游地址不可用，未修改路由")
+	}
+	restart := running && (listenAddr != existingCfg.ListenAddr || !oldHealth.matches(watchConfig{UpstreamURL: targetUpstream}))
+	if restart {
+		if _, err := os.Stat(daemonPIDPath(home)); err != nil {
+			return fmt.Errorf("旧版代理由 Codex 托管，请先完全退出 Codex，再运行此安装程序")
+		}
+	}
 	dstBin := installedBinPath(home)
 	if err := os.MkdirAll(filepath.Dir(dstBin), 0o700); err != nil {
 		return err
@@ -891,68 +1021,6 @@ func runInstall(args []string) error {
 		return fmt.Errorf("install native codex plugin: %w", err)
 	}
 
-	// Read existing config.toml cleanly without ever touching auth.json.
-	cfgPath := filepath.Join(home, "config.toml")
-	rawTomlBytes, _ := os.ReadFile(cfgPath)
-	rawToml := string(rawTomlBytes)
-	if len(rawTomlBytes) > 0 {
-		bakPath := cfgPath + ".bak-downgrade-watch-" + time.Now().Format("20060102-150405")
-		_ = os.WriteFile(bakPath, rawTomlBytes, 0o600)
-		rotateConfigBackups(home, 3)
-	}
-
-	activeProvider := detectTopLevelString(rawToml, "model_provider")
-	curTopOpenAIBase := detectTopLevelString(rawToml, "openai_base_url")
-	targetUpstream := resolveUpstreamPreset(*upstream)
-	origBaseURL := existingCfg.OriginalBaseURL
-	origOpenAIBaseURL := existingCfg.OriginalOpenAIBaseURL
-	providerName := existingCfg.ProviderName
-	modifiedOfficial := existingCfg.ModifiedOfficial
-
-	isCustomProvider := activeProvider != "" && !strings.EqualFold(activeProvider, "openai")
-
-	if strings.EqualFold(*upstream, "auto") {
-		if isCustomProvider {
-			curBase := detectProviderBaseURL(rawToml, activeProvider)
-			if curBase != "" && !isLocalhostURL(curBase) {
-				targetUpstream = curBase
-				origBaseURL = curBase
-				providerName = activeProvider
-			} else if existingCfg.OriginalBaseURL != "" && !isLocalhostURL(existingCfg.OriginalBaseURL) {
-				targetUpstream = existingCfg.OriginalBaseURL
-				providerName = activeProvider
-			} else {
-				return fmt.Errorf("provider %q has no non-local upstream base_url in config.toml; pass --upstream https://...", activeProvider)
-			}
-		} else {
-			providerName = "openai"
-			if curTopOpenAIBase != "" && !isLocalhostURL(curTopOpenAIBase) {
-				targetUpstream = curTopOpenAIBase
-				origOpenAIBaseURL = curTopOpenAIBase
-			} else if existingCfg.OriginalOpenAIBaseURL != "" && !isLocalhostURL(existingCfg.OriginalOpenAIBaseURL) {
-				targetUpstream = existingCfg.OriginalOpenAIBaseURL
-			} else {
-				targetUpstream = officialUpstream
-			}
-		}
-	} else {
-		if isCustomProvider {
-			providerName = activeProvider
-			if curBase := detectProviderBaseURL(rawToml, activeProvider); curBase != "" && !isLocalhostURL(curBase) {
-				origBaseURL = curBase
-			}
-		} else {
-			providerName = "openai"
-			if curTopOpenAIBase != "" && !isLocalhostURL(curTopOpenAIBase) {
-				origOpenAIBaseURL = curTopOpenAIBase
-			}
-		}
-	}
-
-	if isLocalhostURL(targetUpstream) {
-		return fmt.Errorf("拒绝将上游设为本地回环地址 %q（避免代理自循环），请显式传 --upstream official 或真实上游 URL", targetUpstream)
-	}
-
 	newToml := rawToml
 	if !*noRoute {
 		localURL := localProxyURLForUpstream(listenAddr, targetUpstream)
@@ -972,10 +1040,6 @@ func runInstall(args []string) error {
 	}
 	newToml = upsertPluginBlocks(newToml, marketplaceDir)
 
-	if err := os.WriteFile(cfgPath, []byte(newToml), 0o600); err != nil {
-		return fmt.Errorf("write config.toml: %w", err)
-	}
-
 	statePath := filepath.Join(wDir, "state.json")
 	newWatchCfg := watchConfig{
 		ListenAddr:            listenAddr,
@@ -988,13 +1052,35 @@ func runInstall(args []string) error {
 		AllowRemote:           *allowRemote,
 		AutostartEnabled:      existingCfg.AutostartEnabled || *autostart,
 	}
+	if restart {
+		if err := stopDaemon(home); err != nil {
+			return err
+		}
+		*startBg = true
+	}
+	rollback := func() {
+		if existing {
+			_ = os.WriteFile(configPath, oldConfig, 0600)
+		} else {
+			_ = os.Remove(configPath)
+		}
+		if restart {
+			_ = startDaemon(home)
+		}
+	}
 	if err := saveWatchConfig(home, newWatchCfg); err != nil {
+		rollback()
 		return err
+	}
+	if err := os.WriteFile(cfgPath, []byte(newToml), 0o600); err != nil {
+		_ = os.WriteFile(cfgPath, rawTomlBytes, 0600)
+		rollback()
+		return fmt.Errorf("write config.toml: %w", err)
 	}
 
 	// Arm a one-time gentle "上岗报到" banner on fresh installs (zero prior turns)
 	// so first-time users immediately know detection is live on their first normal reply.
-	if !*noWelcome {
+	if !*noWelcome && !existing {
 		prevSnap, prevErr := observer.LoadSnapshot(statePath)
 		if prevErr != nil || prevSnap == nil || (prevSnap.FrontierTurns == 0 && prevSnap.TotalObservedTurns == 0) {
 			if st, sErr := observer.NewStateStore(statePath, listenAddr, targetUpstream); sErr == nil {
@@ -1018,7 +1104,9 @@ func runInstall(args []string) error {
 	}
 	if *startBg {
 		if err := startDaemon(home); err != nil {
-			fmt.Fprintf(os.Stderr, "[警告] 启动后台代理失败: %v\n", err)
+			_ = os.WriteFile(cfgPath, rawTomlBytes, 0600)
+			rollback()
+			return fmt.Errorf("启动后台代理失败，已尝试还原路由: %w", err)
 		}
 	}
 
@@ -1065,17 +1153,7 @@ func runUninstall(args []string) error {
 	if err != nil {
 		return err
 	}
-	txt := string(rawBytes)
-	if cfg.ProviderName != "" && !strings.EqualFold(cfg.ProviderName, "openai") && cfg.OriginalBaseURL != "" {
-		txt = rewriteProviderBaseURL(txt, cfg.ProviderName, cfg.OriginalBaseURL)
-	}
-	if cfg.ModifiedOfficial {
-		if cfg.OriginalOpenAIBaseURL != "" {
-			txt = setTopLevelString(txt, "openai_base_url", cfg.OriginalOpenAIBaseURL)
-		} else {
-			txt = removeTopLevelKey(txt, "openai_base_url")
-		}
-	}
+	txt := restoreManagedRoute(string(rawBytes), cfg)
 	txt = removeMCPBlock(txt)
 	txt = removePluginBlocks(txt)
 	if err := os.WriteFile(cfgPath, []byte(txt), 0o600); err != nil {

@@ -11,6 +11,12 @@ import (
 // requests upstream so injected alerts consume 0 follow-up context tokens and
 // models never echo or hallucinate alert banners.
 var alertBlockPrefixes = []string{
+	"\n\n> ⚠️ **【信号提醒】** ",
+	"\n\n> ⚠️ **【信号提醒·演练】** ",
+	"\n\n> 🟢 **【信号恢复】** ",
+	"\n\n> 🟢 **【信号恢复·演练】** ",
+	"\n\n> ⚠️ **【模型名称不一致】** ",
+	"\n\n> ℹ️ **【检测信息不足】** ",
 	"\n\n---\n> 🚨 **【降智警报",
 	"\n\n> 🔴 *仍处于降智状态（已持续 ",
 	"\n\n---\n> 🔴 **【仍未恢复",
@@ -23,6 +29,7 @@ var alertBlockPrefixes = []string{
 // Fast-path ASCII/UTF-8 byte needles to avoid JSON parsing on 99.9% of requests
 // that contain no injected alerts.
 var alertByteNeedles = [][]byte{
+	[]byte("【信号提醒"), []byte("【信号恢复"), []byte("【模型名称不一致】"), []byte("【检测信息不足】"),
 	[]byte("【降智警报"),
 	[]byte("仍处于降智状态（已持续 "),
 	[]byte("【仍未恢复"),
@@ -81,7 +88,9 @@ func StripAlertsFromRequestJSON(raw []byte) ([]byte, bool) {
 		return raw, false
 	}
 	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&doc); err != nil || !json.Valid(raw) {
 		return raw, false
 	}
 	modified := false

@@ -1,7 +1,7 @@
 {
   "name": "codex-downgrade-watch",
-  "version": "1.5.1",
-  "description": "纯代码零消耗被动检测 Codex 降智：平时完全隐身，一降智自动在回复末尾亮警报，恢复自动报喜。",
+  "version": "1.6.0",
+  "description": "被动观察 Codex 的安全缓冲字段和模型名称，不发送额外测试请求。",
   "author": {
     "name": "SongZcode",
     "url": "https://github.com/SongZcode"
@@ -22,8 +22,8 @@
     "logo": "./assets/logo.svg",
     "logoDark": "./assets/logo.svg",
     "displayName": "Codex 降智检测",
-    "shortDescription": "纯代码自动报警：平时隐身，降智/恢复自动在回复底部提醒（0 消耗）",
-    "longDescription": "纯代码本地旁路监听，不带任何 AI 技能或模型工具定义，零提示词开销、零额外测试请求。正常时彻底隐身；一旦检测到账号被偷偷切到小模型，立即在 Codex 回复最底部自动亮起降智警报；几天后恢复正常时自动报喜。",
+    "shortDescription": "连续缺少安全缓冲字段或模型名称不一致时提醒",
+    "longDescription": "仅观察现有对话的响应元数据。连续缺少安全缓冲字段或模型名称不一致时提醒，可在本地看板静音。单个字段无法证明实际模型身份。",
     "developerName": "SongZcode",
     "category": "Developer Tools",
     "capabilities": [

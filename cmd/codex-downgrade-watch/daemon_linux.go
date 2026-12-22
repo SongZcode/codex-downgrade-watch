@@ -62,3 +62,6 @@ func removeAutostart(_ string) error {
 	_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
 	return nil
 }
+func daemonImage(pid int) (string, error) {
+	return os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+}

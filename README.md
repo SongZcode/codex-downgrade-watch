@@ -1,83 +1,59 @@
 # codex-downgrade-watch
 
-**纯代码、0 Token 开销的 Codex 降智自动报警插件。**
+Codex 降智检测 v1.6.0 是一个本地代理。它观察已有对话的 HTTP 和 WebSocket 响应，不会自动发题、发送探测请求或向模型注册工具。
 
-不带任何 AI 技能（Skill），不向模型暴露任何工具定义（0 Prompt Token 占用），不发任何额外测试请求；历史警报文本会在下一轮转发前自动剥离，上游模型永远看不到，真正做到零上下文污染。
+## 如何理解提醒
 
----
+- `x-codex-safety-buffering-enabled` 描述安全缓冲状态。`true` 表示观察到开启，`false` 表示上游明确关闭。两者都不能证明实际运行的模型。字段缺失、值无效、值冲突分别记录。
+- 有可比较元数据时，第一次缺失只记入看板。同一账号、上游、模型和协议在 24 小时内连续两轮缺失，插件会在适合显示的文本回复末尾提醒一次。继续缺失不会重复刷屏。重新观察到开启时可收到一次信号恢复提示。
+- 上游报告的模型名和请求名不一致时，单独提示核对别名与路由。技术详情依次显示请求模型、响应 JSON 模型和 `OpenAI-Model` 或 `X-OpenAI-Model` 报告的模型。`faster_model` 是备选型号，不能当成实际执行型号。
+- 第三方中转只返回配额或剥离元数据时，显示“检测信息不足”。中转返回的字段也可能被改写。同一 API Key 后的多个上游账号无法在客户端区分。官方按量 API（`api.openai.com`）不适用这项检测。
+- Codex 0.179.0 选择持续模式 `persistent` 时，实际请求的 `reasoning.effort` 是 `disabled`。这里的 `disabled` 与安全缓冲开关无关。插件保留原始请求参数。上游明确拒绝该值或 `persistent` 时，看板单独提示“推理参数不兼容”，请求失败不累计缺失次数。
 
-## 怎么工作？装完就忘掉它
+单个字段或模型自报名称都不足以验证服务端模型身份。请结合路由、供应商记录和实际任务表现判断。
 
-1. **刚装完发第一句话 → 轻柔报到一次**
-   - 全新安装后，第一次在 Codex 正常对话命中真实旗舰模型时，末尾提示一次 `🛡️ Codex 降智检测已生效`，让你立刻安心确认已经跑通；之后正常时**彻底隐身，不改一个字**。
-2. **一发生降智 → 立刻在 Codex 回复最底部自动报警**
-   - 一旦确认当前账号被偷偷切到小模型（前沿模型连续 2 轮缺失 `x-codex-safety-buffering-enabled: true`），插件在回复末尾直接亮起警报：
-     > 🚨 **【降智警报】当前账号已被偷偷切到小模型**（发现于 今天 13:27）。刚才这条回答未命中真实旗舰大模型，建议先换号或停用；过几天随便发一句会自动检测是否恢复。
-   - 后续只要还没恢复，每轮最终回复末尾附带一行超短红标 `🔴 仍处于降智状态（已持续 X 分钟 / X 天）`（自动跳过多步编程工具调用的中间过程提示，不刷屏）。
-3. **换号不串台，几天后切回老号 → 随便聊一句自动报喜**
-   - 自动按账号单向哈希指纹隔离状态（不存任何明文 Token/Key）：换新号不会误报“已恢复”，几天后切回原号复测自动接续计时；恢复真实旗舰模型时自动弹出喜报：
-     > 🎉 **【已恢复正常】当前账号已恢复为真实旗舰大模型！**（此前降智共持续 3 天 2 小时，现在可以放心正常使用了。）
-   - 之后重新恢复完全隐身。
+## 安装和升级
 
----
+1. 先完全退出 Codex。使用本地构建产物或 [Releases](https://github.com/SongZcode/codex-downgrade-watch/releases) 中对应系统的版本。Windows 双击 `codex-downgrade-watch-windows-amd64.exe`，按回车选择安装或升级。也可在文件所在目录运行以下命令。
 
-## 快速安装（30 秒）
+   ```powershell
+   .\codex-downgrade-watch-windows-amd64.exe install --daemon
+   ```
 
-### 方式一：一行命令自动安装（最推荐，自动校验 SHA256 + 加入 PATH）
+   macOS 和 Linux 使用相应架构的文件。以下以 Apple Silicon 为例。
 
-**Windows（PowerShell）：**
-```powershell
-irm https://raw.githubusercontent.com/SongZcode/codex-downgrade-watch/main/scripts/install.ps1 | iex
-```
+   ```bash
+   chmod +x ./codex-downgrade-watch-darwin-arm64
+   ./codex-downgrade-watch-darwin-arm64 install --daemon
+   ```
 
-**macOS / Linux（自动处理 macOS Gatekeeper 权限）：**
-```bash
-curl -fsSL https://raw.githubusercontent.com/SongZcode/codex-downgrade-watch/main/scripts/install.sh | sh
-```
+2. 重新打开 Codex。看板右上角显示 `v1.6.0` 即可确认代理版本。v1.5.1 的历史记录会保留在技术详情里，旧判断不参与新版计数。全新安装后，首次观察到信号开启时可以看到一次生效提示。
+3. 如果模型提供商或登录路径变更，重新运行安装程序以接入当前默认提供商。多个配置档单独覆盖的路由需要分别核对。在默认提供商上使用官方按量 API 时，指定 `install --daemon --upstream openai-api`。默认官方上游为 ChatGPT。
 
-### 方式二：直接下载单文件（Windows 支持双击向导安装）
+安装时会备份 `config.toml`，默认只监听本机回环地址。`--autostart` 可选开机自启，`--no-path` 禁止修改用户 PATH。运行 `update` 获取的是 GitHub 已发布版本。
 
-从 [Releases](https://github.com/SongZcode/codex-downgrade-watch/releases) 下载对应系统的单文件：
-- **Windows**：下载 `codex-downgrade-watch-windows-amd64.exe` 后**直接双击运行**，按回车即可完成一键安装并自动打开状态看板（安装后再次双击即为打开看板）。
-- **macOS**：下载 `darwin-arm64`（M 系列芯片）或 `darwin-amd64`（Intel）后运行：
-  ```bash
-  chmod +x ./codex-downgrade-watch-darwin-arm64
-  xattr -dr com.apple.quarantine ./codex-downgrade-watch-darwin-arm64
-  ./codex-downgrade-watch-darwin-arm64 install --daemon
-  ```
-- **Linux**：下载 `linux-amd64` 或 `linux-arm64`，`chmod +x` 后运行 `./codex-downgrade-watch-* install --daemon`。
-
-> **关于开机自启与杀软提示**：默认安装随 Codex 原生插件自动启停，**不写任何开机注册表**，更加轻量安全；如果希望脱离 Codex 窗口长期后台常驻，安装时可追加 `--autostart`（Windows 采用无黑框后台静默拉起）。所有发布包均由 GitHub Actions 公开自动编译并附带 `SHA256SUMS.txt` 可验真。
-
-重启 Codex 后即刻生效。
-
----
-
-## 常用命令（全部 0 Token）
-
-安装完成后已自动配置命令行快捷路径（新开终端可直接运行）：
+## 日常使用
 
 ```bash
-codex-downgrade-watch ui                 # 打开独立可视化状态看板（支持暗黑模式、试看警报、一键静音、查看 5h/7d 配额）
-codex-downgrade-watch status             # 极简人话结论（加 --verbose 看技术详情）
-codex-downgrade-watch alerts off|on      # 临时静音 / 恢复对话内提醒（后台仍保持静默检测）
-codex-downgrade-watch doctor             # 一键自检排障（查路由、代理、上游连通性、日志）
-codex-downgrade-watch update             # 一键检查、校验 SHA256 并升级到最新版
-codex-downgrade-watch simulate downgraded # 在下一条 Codex 对话演练一次降智警报（自动解除，不污染真实记录）
-codex-downgrade-watch clear              # 手动清空本地观测记录
-codex-downgrade-watch uninstall          # 一键还原 config.toml 直连并卸载插件（加 --purge 彻底清理数据与 PATH）
+codex-downgrade-watch ui                   # 打开本地看板
+codex-downgrade-watch status --verbose     # 检查型号、推理参数、元数据帧、信号值和判断依据
+codex-downgrade-watch alerts off           # 静音并取消待执行的提醒演练
+codex-downgrade-watch alerts on            # 恢复提醒
+codex-downgrade-watch retest               # 保留历史，重新开始观察
+codex-downgrade-watch simulate downgraded  # 下次普通文本回复演练一次提醒
+codex-downgrade-watch doctor               # 核对路由、版本和连通性
+codex-downgrade-watch clear                # 清空所有账号观测记录
+codex-downgrade-watch uninstall            # 恢复仍由插件管理的路由并移除插件
 ```
 
----
+## 检测范围与隐私
 
-## 防误报与协议保障
+- 同一回复中多个元数据帧会逐项合并。缺少目标字段的后续帧不会清空先前的值。看板显示元数据帧数、字段值数量和忽略的无关覆盖次数。
+- 跳过 `generate=false` 预热、工具中间步骤、取消、失败、未完成流和辅助模型。可读取到 Codex 回合 ID 时会对其做哈希去重。流式输出的文本增量正常转发，只在收到成功结束事件后处理有限大小的结束帧。结构化响应、纯 JSON、以代码围栏开头的回复不插入提醒。
+- 本地记录保留最近 32 个账号、每个账号最多 100 条记录。账号指纹由上游和登录标识生成，Team 账号在可用时还会区分用户。记录包含型号、时间、配额、协议及状态，不保存对话、完整错误正文、原始回合 ID、Token 或 Key。请勿把密钥放入上游 URL。
+- 可解析的后续请求和上下文压缩请求会去除历史助手回复尾部的插件提示。对于超出解析上限或不能解码的请求，优先原样转发。
 
-- **零上下文污染**：上行转发时自动剥离历史回复中由本插件插入的警报尾标，上游模型完全看不到，既不占后续 Token，也不会被小模型复读模仿。
-- **区分“中转站未透传”与“真降智”**：若第三方中转站剥离了全部 `x-codex-*` 协议头，绝不误报降智，而是温和提示一次“当前中转站未透传检测信号”，避免虚假安全感；遇到多号混池中转站单轮命中降智号时，给出轻提示。
-- **自动学习未来新模型**：不局限于硬编码型号列表，只要任意新旗舰模型正常返回过 `x-codex-safety-buffering-enabled: true`，自动记入旗舰模型白名单，面向未来免升级。
-- **不干扰工具调用与辅助模型**：自动忽略 `codex-auto-review`、`gpt-5.6-luna` 等辅助/小模型，绝不往 `function_call` 中间步骤插字；端口 18765 若被其他程序占用会自动避让。
-- **完整协议与压缩兼容**：原生支持 HTTP SSE + WebSocket v2、`zstd`/`br`/`gzip`/`deflate` 压缩、大包零截断、单调递增 `sequence_number`、Windows/macOS 系统代理与 SOCKS5 WebSocket。
-- **隐私与安全**：默认仅监听 `127.0.0.1` 回环地址；绝不触碰 `auth.json`；`state.json` 仅存单向哈希账号指纹与统计状态，绝不保存任何对话内容、Prompt、Cookie、Bearer Token 或 API Key。
+实现依据见 Codex 0.179.0 的 [安全缓冲处理](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/codex-api/src/safety_buffering.rs)、[流式模型名称](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/codex-api/src/sse/responses.rs) 和 [持续模式参数映射](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/protocol/src/openai_models/reasoning_effort.rs)。
 
 ## License
 

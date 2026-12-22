@@ -44,7 +44,10 @@ func runDaemon(args []string) error {
 
 func startDaemon(codexHome string) error {
 	cfg := loadWatchConfig(codexHome)
-	if proxyAlreadyAlive(cfg.ListenAddr) {
+	if h, ok := readProxyHealth(cfg.ListenAddr); ok {
+		if !h.matches(cfg) {
+			return fmt.Errorf("本地代理仍在使用其他版本或上游，请退出旧版 Codex 后重新安装")
+		}
 		fmt.Printf("旁路代理已在运行: http://%s -> %s\n", cfg.ListenAddr, cfg.UpstreamURL)
 		return nil
 	}
@@ -79,7 +82,7 @@ func startDaemon(codexHome string) error {
 
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
-		if proxyAlreadyAlive(cfg.ListenAddr) {
+		if h, ok := readProxyHealth(cfg.ListenAddr); ok && strings.TrimRight(h.Upstream, "/") == strings.TrimRight(cfg.UpstreamURL, "/") && h.PID == pid {
 			fmt.Printf("后台常驻代理已启动 (PID %d): http://%s -> %s\n", pid, cfg.ListenAddr, cfg.UpstreamURL)
 			fmt.Printf("状态面板: http://%s%sstatus\n", cfg.ListenAddr, observer.ControlPrefix)
 			return nil
@@ -104,8 +107,33 @@ func stopDaemon(codexHome string) error {
 		_ = os.Remove(pidPath)
 		return nil
 	}
-	if proc, pErr := os.FindProcess(pid); pErr == nil {
-		_ = proc.Kill()
+	cfg := loadWatchConfig(codexHome)
+	h, ok := readProxyHealth(cfg.ListenAddr)
+	if !ok {
+		return fmt.Errorf("无法核实代理身份，已保留进程和 PID 记录")
+	}
+	if h.PID != 0 && h.PID != pid {
+		return fmt.Errorf("代理 PID 已变更，未结束其他进程")
+	}
+	image, err := daemonImage(pid)
+	dst := installedBinPath(codexHome)
+	image = strings.TrimSuffix(image, " (deleted)")
+	if err != nil || !(samePath(image, dst) || samePath(image, dst+".old")) {
+		return fmt.Errorf("PID %d 不属于此目录的代理，未结束进程", pid)
+	}
+	proc, err := os.FindProcess(pid)
+	if err != nil {
+		return err
+	}
+	defer proc.Release()
+	if err = proc.Kill(); err != nil {
+		return err
+	}
+	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); {
+		if !proxyAlreadyAlive(cfg.ListenAddr) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	_ = os.Remove(pidPath)
 	fmt.Printf("已停止后台代理进程 (PID %d)。\n", pid)

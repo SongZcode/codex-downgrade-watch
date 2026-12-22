@@ -26,7 +26,8 @@ const (
 // "model" field (supporting zstd/gzip/br/deflate compressed request bodies)
 // without ever truncating requests larger than maxPeek.
 func peekRequestModel(r *http.Request, maxPeek int64) (model string, bodyReader io.Reader, contentLen int64, err error) {
-	model, bodyReader, contentLen, _, err = inspectAndSanitizeRequest(r, maxPeek)
+	info, bodyReader, contentLen, _, err := inspectAndSanitizeRequest(r, maxPeek)
+	model = info.model
 	return model, bodyReader, contentLen, err
 }
 
@@ -34,9 +35,9 @@ func peekRequestModel(r *http.Request, maxPeek int64) (model string, bodyReader 
 // any previously injected codex-downgrade-watch inline alert tails from
 // assistant history entries so upstream LLMs consume 0 extra context tokens
 // and never imitate alert text. Unmodified requests keep original raw/compressed bytes.
-func inspectAndSanitizeRequest(r *http.Request, maxPeek int64) (model string, bodyReader io.Reader, contentLen int64, stripped bool, err error) {
+func inspectAndSanitizeRequest(r *http.Request, maxPeek int64) (info requestInfo, bodyReader io.Reader, contentLen int64, stripped bool, err error) {
 	if r == nil || r.Body == nil {
-		return "", nil, 0, false, nil
+		return requestInfo{structured: true}, nil, 0, false, nil
 	}
 	if maxPeek <= 0 {
 		maxPeek = maxModelPeekBytes
@@ -44,7 +45,7 @@ func inspectAndSanitizeRequest(r *http.Request, maxPeek int64) (model string, bo
 	// Read up to maxPeek+1 bytes to detect whether the request exceeded maxPeek.
 	peeked, readErr := io.ReadAll(io.LimitReader(r.Body, maxPeek+1))
 	if readErr != nil {
-		return "", nil, 0, false, readErr
+		return requestInfo{structured: true}, nil, 0, false, readErr
 	}
 	exceeded := int64(len(peeked)) > maxPeek
 	if exceeded {
@@ -63,21 +64,24 @@ func inspectAndSanitizeRequest(r *http.Request, maxPeek int64) (model string, bo
 			if dec, ok := decompressPayload(peeked, ce, maxDecompressPeek); ok {
 				rawForParse = dec
 			} else {
-				return "", bodyReader, contentLen, false, nil
+				return requestInfo{structured: true}, bodyReader, contentLen, false, nil
 			}
 		} else {
 			// Compressed body larger than maxPeek: rely on response metadata fallback.
-			return "", bodyReader, contentLen, false, nil
+			return requestInfo{structured: true}, bodyReader, contentLen, false, nil
 		}
 	}
 
-	model = strings.TrimSpace(gjson.GetBytes(rawForParse, "model").String())
+	info = inspectRequest(rawForParse, r.Header.Get("x-codex-turn-metadata"))
+	if exceeded {
+		info.structured = true
+	}
 	if !exceeded {
 		if cleaned, modified := StripAlertsFromRequestJSON(rawForParse); modified {
-			return model, bytes.NewReader(cleaned), int64(len(cleaned)), true, nil
+			return info, bytes.NewReader(cleaned), int64(len(cleaned)), true, nil
 		}
 	}
-	return model, bodyReader, contentLen, false, nil
+	return info, bodyReader, contentLen, false, nil
 }
 
 // decompressPayload decodes gzip, zstd, br, or deflate payloads safely up to maxBytes.
@@ -100,34 +104,34 @@ func decompressPayload(raw []byte, contentEncoding string, maxBytes int64) ([]by
 			var gz *gzip.Reader
 			gz, err = gzip.NewReader(bytes.NewReader(cur))
 			if err == nil {
-				out, err = io.ReadAll(io.LimitReader(gz, maxBytes))
+				out, err = io.ReadAll(io.LimitReader(gz, maxBytes+1))
 				_ = gz.Close()
 			}
 		case "zstd":
 			var zr *zstd.Decoder
 			zr, err = zstd.NewReader(bytes.NewReader(cur))
 			if err == nil {
-				out, err = io.ReadAll(io.LimitReader(zr, maxBytes))
+				out, err = io.ReadAll(io.LimitReader(zr, maxBytes+1))
 				zr.Close()
 			}
 		case "br":
 			br := brotli.NewReader(bytes.NewReader(cur))
-			out, err = io.ReadAll(io.LimitReader(br, maxBytes))
+			out, err = io.ReadAll(io.LimitReader(br, maxBytes+1))
 		case "deflate":
 			var zr io.ReadCloser
 			zr, err = zlib.NewReader(bytes.NewReader(cur))
 			if err == nil {
-				out, err = io.ReadAll(io.LimitReader(zr, maxBytes))
+				out, err = io.ReadAll(io.LimitReader(zr, maxBytes+1))
 				_ = zr.Close()
 			} else {
 				fr := flate.NewReader(bytes.NewReader(cur))
-				out, err = io.ReadAll(io.LimitReader(fr, maxBytes))
+				out, err = io.ReadAll(io.LimitReader(fr, maxBytes+1))
 				_ = fr.Close()
 			}
 		default:
 			return nil, false
 		}
-		if err != nil {
+		if err != nil || int64(len(out)) > maxBytes {
 			return nil, false
 		}
 		cur = out
@@ -137,6 +141,8 @@ func decompressPayload(raw []byte, contentEncoding string, maxBytes int64) ([]by
 
 // sseMetadataResult captures extracted fields from a streamed HTTP response.
 type sseMetadataResult struct {
+	Record          TurnRecord
+	ToolStep        bool
 	LooksLikeSSE    bool
 	ResponseModel   string
 	OutputTokens    int
@@ -155,6 +161,8 @@ type sseLineSniffer struct {
 	lineOverflow  bool
 	jsonFallback  bytes.Buffer
 	checkedPrefix bool
+	onTerminal    func(sseMetadataResult)
+	onRejection   func(TurnRecord, []byte)
 }
 
 func (s *sseLineSniffer) Write(p []byte) (int, error) {
@@ -163,7 +171,7 @@ func (s *sseLineSniffer) Write(p []byte) (int, error) {
 
 	if !s.checkedPrefix && len(p) > 0 {
 		s.checkedPrefix = true
-		if bytes.Contains(p, []byte("event:")) || bytes.Contains(p, []byte("data:")) {
+		if bytes.HasPrefix(bytes.TrimSpace(p), []byte("event:")) || bytes.HasPrefix(bytes.TrimSpace(p), []byte("data:")) {
 			s.res.LooksLikeSSE = true
 		}
 	}
@@ -235,20 +243,41 @@ func (s *sseLineSniffer) flushLine() {
 		s.res.LooksLikeSSE = true
 	}
 	switch et {
+	case "response.metadata", "codex.response.metadata":
+		s.res.Record.absorbEvent([]byte(payload))
+	case "response.output_item.added", "response.output_item.done":
+		if intermediateItem(gjson.Get(payload, "item")) {
+			s.res.ToolStep = true
+		}
 	case "response.created":
+		s.res.Record.absorbEvent([]byte(payload))
 		if m := strings.TrimSpace(gjson.Get(payload, "response.model").String()); m != "" {
 			s.res.ResponseModel = m
 		}
-	case "response.completed", "response.incomplete", "response.done":
+	case "response.incomplete", "response.cancelled", "response.canceled":
+		s.res.Failed = true
+	case "response.completed", "response.done":
+		s.res.Record.absorbEvent([]byte(payload))
 		s.res.TerminalSeen = true
 		resp := gjson.Get(payload, "response")
+		if !successfulStatus(resp.Get("status").String()) {
+			s.res.Failed = true
+		}
+		s.res.ToolStep = s.res.ToolStep || hasToolStep(resp)
 		if m := strings.TrimSpace(resp.Get("model").String()); m != "" {
 			s.res.ResponseModel = m
 		}
 		s.res.OutputTokens = int(resp.Get("usage.output_tokens").Int())
 		s.res.ReasoningTokens = int(resp.Get("usage.output_tokens_details.reasoning_tokens").Int())
+		if s.onTerminal != nil {
+			s.onTerminal(s.res)
+			s.onTerminal = nil
+		}
 	case "response.failed", "error":
 		s.res.Failed = true
+		if s.onRejection != nil {
+			s.onRejection(s.res.Record, []byte(payload))
+		}
 	}
 }
 
@@ -261,6 +290,13 @@ func (s *sseLineSniffer) Finish() sseMetadataResult {
 	if !s.res.LooksLikeSSE && s.jsonFallback.Len() > 0 {
 		raw := s.jsonFallback.Bytes()
 		if gjson.ValidBytes(raw) {
+			if !successfulStatus(gjson.GetBytes(raw, "status").String()) {
+				s.res.Failed = true
+			}
+			s.res.ToolStep = hasToolStep(gjson.ParseBytes(raw))
+			if h := gjson.GetBytes(raw, "headers"); h.IsObject() {
+				s.res.Record.absorbHeaders(h)
+			}
 			if gjson.GetBytes(raw, "error").Exists() && gjson.GetBytes(raw, "error").Type != gjson.Null {
 				s.res.Failed = true
 			}
@@ -287,12 +323,24 @@ type responseStreamSniffer struct {
 	encoding string
 }
 
-func newResponseStreamSniffer(contentEncoding string, isSSE bool) *responseStreamSniffer {
+func newResponseStreamSniffer(contentEncoding string, isSSE bool, rec TurnRecord, store *StateStore) *responseStreamSniffer {
 	enc := strings.ToLower(strings.TrimSpace(contentEncoding))
 	if idx := strings.LastIndex(enc, ","); idx >= 0 {
 		enc = strings.TrimSpace(enc[idx+1:])
 	}
-	sn := &sseLineSniffer{}
+	sn := &sseLineSniffer{res: sseMetadataResult{Record: rec}}
+	// Clients can close right after response.completed without waiting for
+	// the trailing gzip checksum or the upstream to close the connection.
+	sn.onRejection = store.observeEffortError
+	sn.onTerminal = func(result sseMetadataResult) {
+		if result.ToolStep || result.Failed {
+			return
+		}
+		r := result.Record
+		r.Transport = "http_sse"
+		r.OutputTokens, r.ReasoningTokens = result.OutputTokens, result.ReasoningTokens
+		store.finishReply(r, false)
+	}
 	if isSSE {
 		sn.res.LooksLikeSSE = true
 	}

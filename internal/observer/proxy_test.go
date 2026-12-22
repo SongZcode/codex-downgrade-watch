@@ -17,7 +17,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-func TestProxy_PassiveHTTPNormalAndDowngraded_ZeroExtraCalls(t *testing.T) {
+func TestProxy_PassiveHTTPNormalAndMissing_ZeroExtraCalls(t *testing.T) {
 	var upstreamCalls atomic.Int32
 	var emitSafetyHeader atomic.Bool
 	emitSafetyHeader.Store(true)
@@ -31,6 +31,7 @@ func TestProxy_PassiveHTTPNormalAndDowngraded_ZeroExtraCalls(t *testing.T) {
 			w.Header().Set(HeaderSafetyBufferingEnabled, "true")
 			w.Header().Set(HeaderSafetyBufferingFasterModel, "gpt-6-luna")
 		}
+		w.Header().Set("X-Codex-Turn-State", "present")
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		if f, ok := w.(http.Flusher); ok {
@@ -63,7 +64,7 @@ func TestProxy_PassiveHTTPNormalAndDowngraded_ZeroExtraCalls(t *testing.T) {
 		return resp
 	}
 
-	// 1. Normal frontier turn -> VerdictNormal + upstream marked verified + header passed through
+	// 1. Normal frontier turn with header passed through
 	resp1 := sendTurn("gpt-6.3-astra")
 	if got := resp1.Header.Get(HeaderSafetyBufferingEnabled); got != "true" {
 		t.Fatalf("expected safety header passthrough, got %q", got)
@@ -81,18 +82,18 @@ func TestProxy_PassiveHTTPNormalAndDowngraded_ZeroExtraCalls(t *testing.T) {
 		t.Fatalf("luna model should be skipped: %+v", snap)
 	}
 
-	// 3. Frontier model missing header once on verified relay -> Suspect (1/2)
+	// 3. Frontier model missing header once on a relay with turn-state -> Suspect (1/2)
 	sendTurn("gpt-6.3-astra")
 	snap = store.Snapshot()
 	if snap.OverallVerdict != VerdictSuspect || snap.ConsecutiveMisses != 1 {
 		t.Fatalf("expected suspect after 1 miss: %+v", snap)
 	}
 
-	// 4. Frontier model missing header twice -> Downgraded (2/2)
+	// 4. Frontier model missing header twice -> signal missing (2/2)
 	sendTurn("gpt-6.3-astra")
 	snap = store.Snapshot()
-	if snap.OverallVerdict != VerdictDowngraded || snap.ConsecutiveMisses != 2 {
-		t.Fatalf("expected downgraded after 2 misses: %+v", snap)
+	if snap.OverallVerdict != VerdictSignalMissing || snap.ConsecutiveMisses != 2 {
+		t.Fatalf("expected missing signal after 2 misses: %+v", snap)
 	}
 
 	// Verify ZERO extra upstream calls were made (only our 4 client calls).
@@ -110,8 +111,8 @@ func TestProxy_PassiveHTTPNormalAndDowngraded_ZeroExtraCalls(t *testing.T) {
 	if err := json.NewDecoder(stResp.Body).Decode(&apiSnap); err != nil {
 		t.Fatal(err)
 	}
-	if apiSnap.OverallVerdict != VerdictDowngraded {
-		t.Fatalf("expected downgraded from status API, got %s", apiSnap.OverallVerdict)
+	if apiSnap.OverallVerdict != VerdictSignalMissing {
+		t.Fatalf("expected missing signal from status API, got %s", apiSnap.OverallVerdict)
 	}
 	if got := upstreamCalls.Load(); got != 4 {
 		t.Fatalf("status check must consume 0 upstream calls, got %d", got)
@@ -442,7 +443,7 @@ func TestProxy_WebSocketUnverifiedRelayWithoutMetadata(t *testing.T) {
 	}
 }
 
-func TestStateStore_TTL_MixedPool_Stale_AndAPIKeyEndpoint(t *testing.T) {
+func TestStateStore_TTL_NoPoolInference_Stale_AndAPIKeyEndpoint(t *testing.T) {
 	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 	now := t0
 	store, _ := NewStateStore(filepath.Join(t.TempDir(), "ttl.json"), "127.0.0.1:18765", "https://chatgpt.com/backend-api/codex")
@@ -476,7 +477,7 @@ func TestStateStore_TTL_MixedPool_Stale_AndAPIKeyEndpoint(t *testing.T) {
 		t.Fatalf("expected TTL reset to suspect (1/2), got %s (misses=%d)", snap.OverallVerdict, snap.ConsecutiveMisses)
 	}
 
-	// Normal turn right after -> OverallVerdict Normal PLUS MixedPoolWarning!
+	// An alternating signal on a direct connection cannot identify a relay pool.
 	now = now.Add(2 * time.Minute)
 	store.Record(TurnRecord{
 		Timestamp:              now.Format(time.RFC3339),
@@ -488,8 +489,8 @@ func TestStateStore_TTL_MixedPool_Stale_AndAPIKeyEndpoint(t *testing.T) {
 		SafetyBufferingEnabled: true,
 	})
 	snap = store.Snapshot()
-	if snap.OverallVerdict != VerdictNormal || snap.MixedPoolWarning == "" {
-		t.Fatalf("expected Normal + MixedPoolWarning, got verdict=%s warn=%q", snap.OverallVerdict, snap.MixedPoolWarning)
+	if snap.OverallVerdict != VerdictNormal || strings.Contains(snap.OverallSummary, "中转池") {
+		t.Fatalf("unexpected pool inference: %s (%s)", snap.OverallVerdict, snap.OverallSummary)
 	}
 
 	// Advance clock by 25h -> Stale becomes true
@@ -511,13 +512,13 @@ func TestStateStore_TTL_MixedPool_Stale_AndAPIKeyEndpoint(t *testing.T) {
 	}
 }
 
-func TestStateStore_MultiDayDowngradeAndRecoveryTracking(t *testing.T) {
+func TestStateStore_RetestDoesNotExtrapolateAcrossDays(t *testing.T) {
 	day1 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 	now := day1
 	store, _ := NewStateStore(filepath.Join(t.TempDir(), "recovery.json"), "127.0.0.1:18765", "https://chatgpt.com/backend-api/codex")
 	store.nowFn = func() time.Time { return now }
 
-	// Day 1: 2 misses -> confirmed downgraded, records DowngradeSince
+	// Day 1: 2 misses -> start a missing-signal interval
 	for i := 0; i < 2; i++ {
 		now = day1.Add(time.Duration(i) * time.Minute)
 		store.Record(TurnRecord{
@@ -530,19 +531,18 @@ func TestStateStore_MultiDayDowngradeAndRecoveryTracking(t *testing.T) {
 		})
 	}
 	s1 := store.Snapshot()
-	if s1.OverallVerdict != VerdictDowngraded || s1.DowngradeSince == "" {
-		t.Fatalf("expected downgraded with DowngradeSince, got %+v", s1)
+	if s1.OverallVerdict != VerdictSignalMissing || s1.SignalMissingSince == "" {
+		t.Fatalf("expected missing-signal interval, got %+v", s1)
 	}
-	since := s1.DowngradeSince
 
 	// Day 4 (3 days 2 hours later): user clicks "复测是否恢复"
 	now = day1.Add(74 * time.Hour)
 	sRetest := store.StartRetest()
-	if !sRetest.Retesting || sRetest.DowngradeSince != since {
-		t.Fatalf("StartRetest must keep DowngradeSince=%q, got %+v", since, sRetest)
+	if !sRetest.Retesting || sRetest.SignalMissingSince != "" || len(sRetest.RecentTurns) != 2 || sRetest.ConsecutiveMisses != 0 {
+		t.Fatalf("reset should keep history and clear evidence, got %+v", sRetest)
 	}
 
-	// User sends 1 normal turn -> automatically marks RECOVERED with duration!
+	// One new observation cannot establish the duration of a prior gap.
 	now = now.Add(time.Minute)
 	sRec := store.Record(TurnRecord{
 		Timestamp:              now.Format(time.RFC3339),
@@ -553,11 +553,11 @@ func TestStateStore_MultiDayDowngradeAndRecoveryTracking(t *testing.T) {
 		CodexHeadersObserved:   true,
 		SafetyBufferingEnabled: true,
 	})
-	if sRec.OverallVerdict != VerdictNormal || sRec.RecoveredAt == "" || sRec.LastDowngradeSince != since || sRec.DowngradeSince != "" || sRec.Retesting {
+	if sRec.OverallVerdict != VerdictNormal || sRec.RecoveredAt != "" || sRec.LastSignalMissingSince != "" || sRec.SignalMissingSince != "" || sRec.Retesting {
 		t.Fatalf("expected clean recovery transition, got %+v", sRec)
 	}
-	if !strings.Contains(sRec.OverallSummary, "已恢复正常") || !strings.Contains(sRec.OverallSummary, "3 天") {
-		t.Fatalf("expected human recovery summary with duration, got %q", sRec.OverallSummary)
+	if strings.Contains(sRec.OverallSummary, "已恢复正常") || strings.Contains(sRec.OverallSummary, "3 天") {
+		t.Fatalf("unexpected unobserved duration, got %q", sRec.OverallSummary)
 	}
 }
 

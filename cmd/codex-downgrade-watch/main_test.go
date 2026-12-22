@@ -1,6 +1,9 @@
 package main
 
 import (
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,7 +64,7 @@ wire_api = "responses"
 	}
 
 	// 1. First install on default 18765 -> preserves /api/v1 path!
-	if err := runInstall([]string{"--codex-home", home, "--listen", "127.0.0.1:18765"}); err != nil {
+	if err := runInstall([]string{"--codex-home", home}); err != nil {
 		t.Fatal(err)
 	}
 	cfg1 := loadWatchConfig(home)
@@ -69,7 +72,7 @@ wire_api = "responses"
 		t.Fatalf("unexpected cfg1: %+v", cfg1)
 	}
 	raw1, _ := os.ReadFile(cfgPath)
-	if got := detectProviderBaseURL(string(raw1), "my-relay"); got != "http://127.0.0.1:18765/api/v1" {
+	if got := detectProviderBaseURL(string(raw1), "my-relay"); got != "http://"+cfg1.ListenAddr+"/api/v1" {
 		t.Fatalf("expected /api/v1 path preserved in local URL, got %q", got)
 	}
 	if !strings.Contains(string(raw1), "[marketplaces.codex-downgrade-watch]") ||
@@ -80,8 +83,9 @@ wire_api = "responses"
 		t.Fatalf("expected cached native plugin bundle: %v", err)
 	}
 
-	// 2. Re-install with a DIFFERENT port 19999 -> must NOT loop back to 18765!
-	if err := runInstall([]string{"--codex-home", home, "--listen", "127.0.0.1:19999"}); err != nil {
+	// Reinstall on a separate free port without chaining through the old proxy.
+	port := testListenAddress(t)
+	if err := runInstall([]string{"--codex-home", home, "--listen", port}); err != nil {
 		t.Fatal(err)
 	}
 	cfg2 := loadWatchConfig(home)
@@ -89,8 +93,8 @@ wire_api = "responses"
 		t.Fatalf("re-install port change corrupted upstream/original URL (loop bug!): %+v", cfg2)
 	}
 	raw2, _ := os.ReadFile(cfgPath)
-	if got := detectProviderBaseURL(string(raw2), "my-relay"); got != "http://127.0.0.1:19999/api/v1" {
-		t.Fatalf("expected updated local port 19999, got %q", got)
+	if got := detectProviderBaseURL(string(raw2), "my-relay"); got != "http://"+port+"/api/v1" {
+		t.Fatalf("expected updated local port, got %q", got)
 	}
 
 	// 3. Uninstall restores exact original base_url and removes MCP & native plugin
@@ -126,7 +130,7 @@ func TestInstallSingleSourcePluginAndBackupRotationAndSemver(t *testing.T) {
 		_ = os.WriteFile(name, []byte("old"), 0o600)
 	}
 
-	if err := runInstall([]string{"--codex-home", home, "--listen", "127.0.0.1:18765"}); err != nil {
+	if err := runInstall([]string{"--codex-home", home}); err != nil {
 		t.Fatal(err)
 	}
 	raw, _ := os.ReadFile(cfgPath)
@@ -165,7 +169,7 @@ func TestInstallPreservesAndRestoresTopLevelOpenAIBaseURL(t *testing.T) {
 		t.Fatalf("failed to preserve custom top-level openai_base_url: %+v", cfg)
 	}
 	raw, _ := os.ReadFile(cfgPath)
-	if got := detectTopLevelString(string(raw), "openai_base_url"); got != "http://127.0.0.1:18765/openai" {
+	if got := detectTopLevelString(string(raw), "openai_base_url"); got != "http://"+cfg.ListenAddr+"/openai" {
 		t.Fatalf("unexpected local openai_base_url: %q", got)
 	}
 
@@ -205,5 +209,74 @@ func TestLocalProxyURLForUpstream(t *testing.T) {
 		if got := localProxyURLForUpstream("127.0.0.1:18765", tc.up); got != tc.want {
 			t.Errorf("localProxyURLForUpstream(%q) = %q, want %q", tc.up, got, tc.want)
 		}
+	}
+}
+
+func testListenAddress(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().String()
+}
+
+func TestProviderChangeAndUserOverride(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, "config.toml")
+	const custom = `model_provider = "relay"
+[model_providers.relay]
+base_url = "https://relay.example.com/v1"
+`
+	write := func(v string) {
+		if err := os.WriteFile(path, []byte(v), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() string {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	install := func() {
+		if err := runInstall([]string{"--codex-home", home, "--no-path"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(custom)
+	install()
+	if needsUpgrade(home) {
+		t.Fatal("fresh install still needs upgrade")
+	}
+	write(strings.Replace(read(), `model_provider = "relay"`, `model_provider = "openai"`, 1))
+	install()
+	if detectProviderBaseURL(read(), "relay") != "https://relay.example.com/v1" || loadWatchConfig(home).UpstreamURL != officialUpstream {
+		t.Fatal("mixed login routes after switching to OAuth")
+	}
+	write(setTopLevelString(read(), "openai_base_url", "https://user.example.com/v1"))
+	if err := runUninstall([]string{"--codex-home", home}); err != nil {
+		t.Fatal(err)
+	}
+	if detectTopLevelString(read(), "openai_base_url") != "https://user.example.com/v1" {
+		t.Fatal("uninstall clobbered manual override")
+	}
+}
+
+func TestInstallDoesNotAdoptForeignHTTPServer(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte(`{"ok":true}`)) }))
+	defer up.Close()
+	addr := strings.TrimPrefix(up.URL, "http://")
+	if proxyAlreadyAlive(addr) {
+		t.Fatal("generic 200 is not the watcher")
+	}
+	home := t.TempDir()
+	if err := runInstall([]string{"--codex-home", home, "--no-path", "--listen", addr}); err == nil {
+		t.Fatal("occupied port adopted")
+	}
+	if _, err := os.Stat(filepath.Join(home, "config.toml")); !os.IsNotExist(err) {
+		t.Fatal("modified config before validation")
 	}
 }
