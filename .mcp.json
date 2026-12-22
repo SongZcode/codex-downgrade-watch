@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "codex_downgrade_watch": {
+      "command": "codex-downgrade-watch",
+      "args": ["mcp"]
+    }
+  }
+}

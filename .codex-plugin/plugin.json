@@ -1,0 +1,35 @@
+{
+  "name": "codex-downgrade-watch",
+  "version": "1.0.0",
+  "description": "Zero-token passive observer plugin for Codex: detects silent account-level routing to smaller models via x-codex-safety-buffering-enabled on HTTP SSE and WebSocket responses.",
+  "author": {
+    "name": "SongZcode",
+    "url": "https://github.com/SongZcode"
+  },
+  "homepage": "https://github.com/SongZcode/codex-downgrade-watch",
+  "repository": "https://github.com/SongZcode/codex-downgrade-watch",
+  "license": "MIT",
+  "keywords": [
+    "codex",
+    "downgrade",
+    "model-routing",
+    "safety-buffering",
+    "zero-cost",
+    "observer"
+  ],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Codex 降智检测（0 消耗）",
+    "shortDescription": "零额外消耗被动检测 Codex 是否被静默路由到小模型",
+    "longDescription": "通过本地 127.0.0.1 透明 HTTP SSE / WebSocket 旁路监听，在不发送任何额外测试请求、不消耗任何额外 Token 的前提下，实时读取 OpenAI 上游响应头与 WebSocket codex.response.metadata 帧中的 x-codex-safety-buffering-enabled 信号，准确判断当前账号/线路是否被降智路由到小模型（支持官方直连与任意第三方中转）。",
+    "developerName": "SongZcode",
+    "category": "Developer Tools",
+    "capabilities": [
+      "Read"
+    ],
+    "defaultPrompt": [
+      "检查我当前的 Codex 有没有被降智路由到小模型",
+      "查看最近几轮 Codex 请求的响应头与降智检测记录"
+    ]
+  }
+}
