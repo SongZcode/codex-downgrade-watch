@@ -1,6 +1,6 @@
 {
   "name": "codex-downgrade-watch",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "纯代码零消耗被动检测 Codex 降智：平时完全隐身，一降智自动在回复末尾亮警报，恢复自动报喜。",
   "author": {
     "name": "SongZcode",

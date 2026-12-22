@@ -26,8 +26,17 @@ const (
 // "model" field (supporting zstd/gzip/br/deflate compressed request bodies)
 // without ever truncating requests larger than maxPeek.
 func peekRequestModel(r *http.Request, maxPeek int64) (model string, bodyReader io.Reader, contentLen int64, err error) {
+	model, bodyReader, contentLen, _, err = inspectAndSanitizeRequest(r, maxPeek)
+	return model, bodyReader, contentLen, err
+}
+
+// inspectAndSanitizeRequest peeks the request model AND transparently strips
+// any previously injected codex-downgrade-watch inline alert tails from
+// assistant history entries so upstream LLMs consume 0 extra context tokens
+// and never imitate alert text. Unmodified requests keep original raw/compressed bytes.
+func inspectAndSanitizeRequest(r *http.Request, maxPeek int64) (model string, bodyReader io.Reader, contentLen int64, stripped bool, err error) {
 	if r == nil || r.Body == nil {
-		return "", nil, 0, nil
+		return "", nil, 0, false, nil
 	}
 	if maxPeek <= 0 {
 		maxPeek = maxModelPeekBytes
@@ -35,7 +44,7 @@ func peekRequestModel(r *http.Request, maxPeek int64) (model string, bodyReader 
 	// Read up to maxPeek+1 bytes to detect whether the request exceeded maxPeek.
 	peeked, readErr := io.ReadAll(io.LimitReader(r.Body, maxPeek+1))
 	if readErr != nil {
-		return "", nil, 0, readErr
+		return "", nil, 0, false, readErr
 	}
 	exceeded := int64(len(peeked)) > maxPeek
 	if exceeded {
@@ -54,16 +63,21 @@ func peekRequestModel(r *http.Request, maxPeek int64) (model string, bodyReader 
 			if dec, ok := decompressPayload(peeked, ce, maxDecompressPeek); ok {
 				rawForParse = dec
 			} else {
-				return "", bodyReader, contentLen, nil
+				return "", bodyReader, contentLen, false, nil
 			}
 		} else {
 			// Compressed body larger than maxPeek: rely on response metadata fallback.
-			return "", bodyReader, contentLen, nil
+			return "", bodyReader, contentLen, false, nil
 		}
 	}
 
 	model = strings.TrimSpace(gjson.GetBytes(rawForParse, "model").String())
-	return model, bodyReader, contentLen, nil
+	if !exceeded {
+		if cleaned, modified := StripAlertsFromRequestJSON(rawForParse); modified {
+			return model, bytes.NewReader(cleaned), int64(len(cleaned)), true, nil
+		}
+	}
+	return model, bodyReader, contentLen, false, nil
 }
 
 // decompressPayload decodes gzip, zstd, br, or deflate payloads safely up to maxBytes.

@@ -1,0 +1,212 @@
+package main
+
+import (
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"codex-downgrade-watch/internal/observer"
+)
+
+const githubRepoSlug = "SongZcode/codex-downgrade-watch"
+
+type ghRelease struct {
+	TagName string `json:"tag_name"`
+	HTMLURL string `json:"html_url"`
+	Assets  []struct {
+		Name               string `json:"name"`
+		BrowserDownloadURL string `json:"browser_download_url"`
+	} `json:"assets"`
+}
+
+func expectedReleaseAssetName(goos, goarch string) string {
+	name := fmt.Sprintf("codex-downgrade-watch-%s-%s", goos, goarch)
+	if goos == "windows" {
+		name += ".exe"
+	}
+	return name
+}
+
+func compareSemver(a, b string) int {
+	parse := func(v string) [3]int {
+		v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+		if idx := strings.IndexAny(v, "-+"); idx >= 0 {
+			v = v[:idx]
+		}
+		parts := strings.Split(v, ".")
+		var nums [3]int
+		for i := 0; i < 3 && i < len(parts); i++ {
+			n, _ := strconv.Atoi(parts[i])
+			nums[i] = n
+		}
+		return nums
+	}
+	pa, pb := parse(a), parse(b)
+	for i := 0; i < 3; i++ {
+		if pa[i] < pb[i] {
+			return -1
+		}
+		if pa[i] > pb[i] {
+			return 1
+		}
+	}
+	return 0
+}
+
+func runUpdate(args []string) error {
+	fs := flag.NewFlagSet("update", flag.ExitOnError)
+	codexHome := fs.String("codex-home", defaultCodexHome(), "Codex home directory")
+	checkOnly := fs.Bool("check", false, "Only check whether a newer release is available")
+	force := fs.Bool("force", false, "Re-download and reinstall even if version matches")
+	_ = fs.Parse(args)
+
+	fmt.Printf("正在检查最新版本（当前 v%s, %s/%s）...\n", appVersion, runtime.GOOS, runtime.GOARCH)
+	transport := &http.Transport{
+		Proxy:               observer.ResolveProxyFunc(),
+		TLSHandshakeTimeout: 10 * time.Second,
+		TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12},
+	}
+	client := &http.Client{Timeout: 30 * time.Second, Transport: transport}
+	req, err := http.NewRequest(http.MethodGet, "https://api.github.com/repos/"+githubRepoSlug+"/releases/latest", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "codex-downgrade-watch/"+appVersion)
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("检查更新失败（请确认网络可访问 GitHub）: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("GitHub API 返回 HTTP %d", resp.StatusCode)
+	}
+	var rel ghRelease
+	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+		return fmt.Errorf("解析版本信息失败: %w", err)
+	}
+
+	latest := strings.TrimSpace(rel.TagName)
+	cmp := compareSemver(appVersion, latest)
+	if cmp >= 0 && !*force {
+		fmt.Printf("✅ 当前已是最新版本 (v%s)。\n", appVersion)
+		return nil
+	}
+	fmt.Printf("发现新版本: %s -> %s (%s)\n", "v"+appVersion, latest, rel.HTMLURL)
+	if *checkOnly {
+		fmt.Println("运行 `codex-downgrade-watch update` 即可一键升级。")
+		return nil
+	}
+
+	wantAsset := expectedReleaseAssetName(runtime.GOOS, runtime.GOARCH)
+	var binURL, sumsURL string
+	for _, a := range rel.Assets {
+		switch a.Name {
+		case wantAsset:
+			binURL = a.BrowserDownloadURL
+		case "SHA256SUMS.txt":
+			sumsURL = a.BrowserDownloadURL
+		}
+	}
+	if binURL == "" {
+		return fmt.Errorf("发布页 %s 中未找到适配当前平台的资产 %s", latest, wantAsset)
+	}
+
+	// Download SHA256SUMS.txt first for integrity verification.
+	var expectedHash string
+	if sumsURL != "" {
+		if sResp, sErr := client.Get(sumsURL); sErr == nil {
+			rawSums, _ := io.ReadAll(io.LimitReader(sResp.Body, 128*1024))
+			_ = sResp.Body.Close()
+			for _, line := range strings.Split(string(rawSums), "\n") {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 && strings.TrimPrefix(fields[1], "*") == wantAsset {
+					expectedHash = strings.ToLower(fields[0])
+					break
+				}
+			}
+		}
+	}
+
+	fmt.Printf("正在下载 %s ...\n", wantAsset)
+	dlClient := &http.Client{Timeout: 120 * time.Second, Transport: transport}
+	bResp, err := dlClient.Get(binURL)
+	if err != nil {
+		return fmt.Errorf("下载失败: %w", err)
+	}
+	defer bResp.Body.Close()
+	if bResp.StatusCode != http.StatusOK {
+		return fmt.Errorf("下载资产返回 HTTP %d", bResp.StatusCode)
+	}
+
+	tmpDir, err := os.MkdirTemp("", "cdw-update-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+	tmpBin := filepath.Join(tmpDir, wantAsset)
+	f, err := os.OpenFile(tmpBin, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	hasher := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(f, hasher), bResp.Body); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("保存下载文件失败: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+
+	gotHash := hex.EncodeToString(hasher.Sum(nil))
+	if expectedHash != "" && !strings.EqualFold(gotHash, expectedHash) {
+		return fmt.Errorf("SHA256 校验失败（预期 %s，实际 %s），已中止升级", expectedHash, gotHash)
+	}
+	if expectedHash != "" {
+		fmt.Printf("SHA256 校验通过 (%s...)\n", gotHash[:12])
+	}
+
+	home := *codexHome
+	dstBin := installedBinPath(home)
+	cfg := loadWatchConfig(home)
+	wasRunning := proxyAlreadyAlive(cfg.ListenAddr)
+
+	if err := os.MkdirAll(filepath.Dir(dstBin), 0o700); err != nil {
+		return err
+	}
+	if err := copyFile(tmpBin, dstBin); err != nil {
+		return fmt.Errorf("替换可执行文件失败: %w", err)
+	}
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(dstBin, 0o755)
+	}
+
+	// Refresh plugin manifest & cache cleanly with the newly installed version.
+	newVer := strings.TrimPrefix(latest, "v")
+	if _, err := installNativeCodexPluginWithVersion(home, dstBin, newVer); err != nil {
+		fmt.Fprintf(os.Stderr, "[警告] 刷新原生插件清单失败: %v\n", err)
+	}
+
+	if wasRunning {
+		_ = stopDaemon(home)
+		time.Sleep(300 * time.Millisecond)
+		if err := startDaemon(home); err != nil {
+			fmt.Fprintf(os.Stderr, "[提示] 自动重启后台代理失败（可手动运行 `codex-downgrade-watch daemon start`）: %v\n", err)
+		}
+	}
+
+	fmt.Printf("✅ 已升级至 %s！重启 Codex 后新版本插件立即生效。\n", latest)
+	return nil
+}

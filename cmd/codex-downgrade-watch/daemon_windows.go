@@ -25,13 +25,17 @@ func configureDetachedCmd(cmd *exec.Cmd) {
 	}
 }
 
+// installAutostart registers a Windows user-level Run entry that invokes our
+// hidden launcher (`autostart-launch`), which immediately hides its console and
+// spawns the detached CREATE_NO_WINDOW proxy daemon so no lingering black cmd
+// window ever stays open on desktop login.
 func installAutostart(codexHome, binPath string) error {
 	k, _, err := registry.CreateKey(registry.CURRENT_USER, windowsRunKey, registry.SET_VALUE)
 	if err != nil {
 		return err
 	}
 	defer k.Close()
-	cmdLine := fmt.Sprintf(`"%s" proxy --codex-home "%s"`, binPath, codexHome)
+	cmdLine := fmt.Sprintf(`"%s" autostart-launch --codex-home "%s"`, binPath, codexHome)
 	return k.SetStringValue(windowsRunValueName, cmdLine)
 }
 

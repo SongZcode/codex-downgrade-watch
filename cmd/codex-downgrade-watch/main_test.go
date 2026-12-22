@@ -94,7 +94,7 @@ wire_api = "responses"
 	}
 
 	// 3. Uninstall restores exact original base_url and removes MCP & native plugin
-	if err := runUninstall([]string{"--codex-home", home}); err != nil {
+	if err := runUninstall([]string{"--codex-home", home, "--purge"}); err != nil {
 		t.Fatal(err)
 	}
 	raw3, _ := os.ReadFile(cfgPath)
@@ -106,6 +106,46 @@ wire_api = "responses"
 	}
 	if _, err := os.Stat(filepath.Join(home, "plugins", "cache", pluginMarketplaceName)); !os.IsNotExist(err) {
 		t.Fatalf("uninstall should remove native plugin cache dir")
+	}
+	if _, err := os.Stat(watchDir(home)); !os.IsNotExist(err) {
+		t.Fatalf("uninstall --purge should remove downgrade-watch data dir")
+	}
+}
+
+func TestInstallSingleSourcePluginAndBackupRotationAndSemver(t *testing.T) {
+	home := t.TempDir()
+	cfgPath := filepath.Join(home, "config.toml")
+	// Include a legacy [mcp_servers.codex_downgrade_watch] block -> default install should clean it up!
+	orig := "model = \"gpt-6.3-astra\"\n\n[mcp_servers.codex_downgrade_watch]\ncommand = \"old\"\n"
+	if err := os.WriteFile(cfgPath, []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Seed 5 old backup files to verify rotation keeps only latest 3.
+	for i := 1; i <= 5; i++ {
+		name := filepath.Join(home, "config.toml.bak-downgrade-watch-20260101-00000"+string(rune('0'+i)))
+		_ = os.WriteFile(name, []byte("old"), 0o600)
+	}
+
+	if err := runInstall([]string{"--codex-home", home, "--listen", "127.0.0.1:18765"}); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(cfgPath)
+	if strings.Contains(string(raw), "[mcp_servers.codex_downgrade_watch]") {
+		t.Fatalf("default install should remove duplicate top-level [mcp_servers.codex_downgrade_watch]:\n%s", string(raw))
+	}
+	baks, _ := filepath.Glob(filepath.Join(home, "config.toml.bak-downgrade-watch-*"))
+	if len(baks) > 3 {
+		t.Fatalf("expected backup rotation to keep at most 3 backups, got %d: %v", len(baks), baks)
+	}
+
+	if compareSemver("1.4.1", "v1.5.0") >= 0 {
+		t.Fatal("expected 1.4.1 < v1.5.0")
+	}
+	if compareSemver("1.5.0", "v1.5.0") != 0 {
+		t.Fatal("expected 1.5.0 == v1.5.0")
+	}
+	if compareSemver("1.10.0", "v1.5.0") <= 0 {
+		t.Fatal("expected 1.10.0 > v1.5.0")
 	}
 }
 

@@ -21,13 +21,15 @@ import (
 // HTTP SSE events while keeping sequence_number strictly monotonic and leaving
 // tool-call turns completely untouched.
 type turnAlertInjector struct {
-	kind            AlertKind
-	text            string
-	injected        bool
-	injectedItemID  string
-	injectedOutIdx  int
-	injectedContIdx int
-	seqOffset       int
+	kind             AlertKind
+	text             string
+	injected         bool
+	injectedItemID   string
+	injectedOutIdx   int
+	injectedContIdx  int
+	seqOffset        int
+	commentaryItems  map[string]bool
+	commentaryOutIdx map[int]bool
 }
 
 func newTurnAlertInjector(kind AlertKind, text string) *turnAlertInjector {
@@ -35,9 +37,42 @@ func newTurnAlertInjector(kind AlertKind, text string) *turnAlertInjector {
 		return nil
 	}
 	return &turnAlertInjector{
-		kind: kind,
-		text: text,
+		kind:             kind,
+		text:             text,
+		commentaryItems:  map[string]bool{},
+		commentaryOutIdx: map[int]bool{},
 	}
+}
+
+// MarkCommentary records a message item whose phase is "commentary" (intermediate
+// narration before a tool call) so repeated AlertStillDown tags wait for the
+// final answer instead of spamming every step of a multi-tool coding loop.
+func (inj *turnAlertInjector) MarkCommentary(itemID string, outIdx int) {
+	if inj == nil {
+		return
+	}
+	if itemID != "" {
+		if inj.commentaryItems == nil {
+			inj.commentaryItems = map[string]bool{}
+		}
+		inj.commentaryItems[itemID] = true
+	}
+	if outIdx >= 0 {
+		if inj.commentaryOutIdx == nil {
+			inj.commentaryOutIdx = map[int]bool{}
+		}
+		inj.commentaryOutIdx[outIdx] = true
+	}
+}
+
+func (inj *turnAlertInjector) isCommentary(itemID string, outIdx int) bool {
+	if inj == nil {
+		return false
+	}
+	if itemID != "" && inj.commentaryItems[itemID] {
+		return true
+	}
+	return inj.commentaryOutIdx[outIdx]
 }
 
 func (inj *turnAlertInjector) Injected() bool {
@@ -58,6 +93,20 @@ func (inj *turnAlertInjector) ProcessEvent(payload []byte) (extraFrames [][]byte
 	}
 
 	switch et {
+	case "response.output_item.added":
+		if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(payload, "item.phase").String()), "commentary") {
+			itemID := strings.TrimSpace(gjson.GetBytes(payload, "item.id").String())
+			outIdx := -1
+			if oi := gjson.GetBytes(payload, "output_index"); oi.Exists() {
+				outIdx = int(oi.Int())
+			}
+			inj.MarkCommentary(itemID, outIdx)
+		}
+		if inj.injected && inj.seqOffset > 0 {
+			return nil, inj.bumpSeqOnly(payload)
+		}
+		return nil, payload
+
 	case "response.output_text.done":
 		if inj.injected {
 			return nil, inj.bumpSeqOnly(payload)
@@ -69,6 +118,13 @@ func (inj *turnAlertInjector) ProcessEvent(payload []byte) (extraFrames [][]byte
 		itemID, _ := obj["item_id"].(string)
 		outIdx := jsonInt(obj["output_index"])
 		contIdx := jsonInt(obj["content_index"])
+
+		// Skip repeating the compact red footer on intermediate "commentary"
+		// narration bubbles during multi-step tool loops (initial 🚨 alarm still
+		// fires immediately so the user can abort right away!).
+		if inj.kind == AlertStillDown && inj.isCommentary(itemID, outIdx) {
+			return nil, inj.bumpSeqOnly(payload)
+		}
 
 		deltaObj := map[string]any{
 			"type":          "response.output_text.delta",

@@ -36,6 +36,12 @@ type Proxy struct {
 	proxyFn    func(*http.Request) (*url.URL, error)
 }
 
+// ResolveProxyFunc returns an HTTP proxy selector honoring environment variables
+// first and falling back to OS system proxy settings (Windows Registry / macOS scutil).
+func ResolveProxyFunc() func(*http.Request) (*url.URL, error) {
+	return resolveProxyFunc()
+}
+
 func NewProxy(upstreamRaw string, store *StateStore) (*Proxy, error) {
 	u, err := url.Parse(strings.TrimSpace(upstreamRaw))
 	if err != nil || u.Scheme == "" || u.Host == "" {
@@ -235,12 +241,37 @@ func (p *Proxy) handleControl(w http.ResponseWriter, r *http.Request) {
 	case "health":
 		snap := p.store.Snapshot()
 		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":              true,
-			"upstream":        p.upstream.String(),
-			"overall_verdict": snap.OverallVerdict,
-			"frontier_turns":  snap.FrontierTurns,
-			"updated_at":      snap.UpdatedAt,
+			"ok":                     true,
+			"app_version":            snap.AppVersion,
+			"upstream":               p.upstream.String(),
+			"overall_verdict":        snap.OverallVerdict,
+			"frontier_turns":         snap.FrontierTurns,
+			"inline_alerts_disabled": snap.InlineAlertsDisabled,
+			"active_account_label":   snap.ActiveAccountLabel,
+			"account_count":          snap.AccountCount,
+			"updated_at":             snap.UpdatedAt,
 		})
+	case "alerts":
+		if r.Method != http.MethodPost {
+			http.Error(w, "POST required", http.StatusMethodNotAllowed)
+			return
+		}
+		if !isAllowedLocalOrigin(r.Header.Get("Origin")) {
+			http.Error(w, "forbidden origin", http.StatusForbidden)
+			return
+		}
+		rawEnabled := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("enabled")))
+		enabled := rawEnabled == "true" || rawEnabled == "1" || rawEnabled == "on"
+		if rawEnabled == "" {
+			var body struct {
+				Enabled *bool `json:"enabled"`
+			}
+			if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body) == nil && body.Enabled != nil {
+				enabled = *body.Enabled
+			}
+		}
+		snap := p.store.SetInlineAlertsEnabled(enabled)
+		writeJSON(w, http.StatusOK, snap)
 	case "retest":
 		if r.Method != http.MethodPost {
 			http.Error(w, "POST required", http.StatusMethodNotAllowed)
@@ -329,13 +360,15 @@ func hasAnyCodexHeader(h http.Header) bool {
 func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	targetURL := p.buildTargetURL(r.URL, false)
 	observeTurn := r.Method == http.MethodPost && isResponsesTurnPath(targetURL.Path)
+	accountKey := AccountFingerprint(p.upstream.Host, r.Header.Get("ChatGPT-Account-Id"), r.Header.Get("Authorization"))
 
 	var bodyReader io.Reader = r.Body
 	var requestedModel string
 	var contentLen int64 = r.ContentLength
+	var bodyStripped bool
 	if observeTurn && r.Body != nil {
 		var err error
-		requestedModel, bodyReader, contentLen, err = peekRequestModel(r, maxModelPeekBytes)
+		requestedModel, bodyReader, contentLen, bodyStripped, err = inspectAndSanitizeRequest(r, maxModelPeekBytes)
 		if err != nil {
 			http.Error(w, "failed to read request body", http.StatusBadRequest)
 			return
@@ -350,6 +383,9 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	outReq.Host = targetURL.Host
 	outReq.ContentLength = contentLen
 	copyHTTPHeaders(outReq.Header, r.Header, hopByHopHTTPHeaders)
+	if bodyStripped {
+		outReq.Header.Del("Content-Encoding")
+	}
 
 	resp, err := p.httpClient.Do(outReq)
 	if err != nil {
@@ -367,7 +403,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var injector *turnAlertInjector
 	if shouldSniff && (isSSE || acceptsSSE) {
-		alertKind, alertText := p.store.PeekAlertForTurn(requestedModel, p.upstream.Host, true, codexHdrs, safetyBuf)
+		alertKind, alertText := p.store.PeekAlertForTurn(accountKey, requestedModel, p.upstream.Host, true, codexHdrs, safetyBuf)
 		if alertKind != AlertNone && alertText != "" {
 			injector = newTurnAlertInjector(alertKind, alertText)
 		}
@@ -469,6 +505,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rec := TurnRecord{
+		AccountKey:             accountKey,
 		Transport:              "http_json",
 		Upstream:               p.upstream.Host,
 		Path:                   targetURL.Path,
@@ -494,6 +531,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	targetURL := p.buildTargetURL(r.URL, true)
+	accountKey := AccountFingerprint(p.upstream.Host, r.Header.Get("ChatGPT-Account-Id"), r.Header.Get("Authorization"))
 
 	upHeaders := http.Header{}
 	copyHTTPHeaders(upHeaders, r.Header, hopByHopWSHeaders)
@@ -590,6 +628,8 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		planType               string
 		quota5h                string
 		quota7d                string
+		commentaryItems        map[string]bool
+		commentaryOutIdx       map[int]bool
 		injectorArmed          bool
 		injector               *turnAlertInjector
 	}
@@ -600,6 +640,8 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		turn.codexHeadersObserved = false
 		turn.safetyBufferingEnabled = false
 		turn.fasterModel = ""
+		turn.commentaryItems = nil
+		turn.commentaryOutIdx = nil
 		turn.injectorArmed = false
 		turn.injector = nil
 	}
@@ -608,9 +650,18 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			return turn.injector
 		}
 		model := firstNonEmpty(turn.requestedModel, turn.responseModel)
-		kind, text := p.store.PeekAlertForTurn(model, p.upstream.Host, turn.metadataObserved, turn.codexHeadersObserved, turn.safetyBufferingEnabled)
+		kind, text := p.store.PeekAlertForTurn(accountKey, model, p.upstream.Host, turn.metadataObserved, turn.codexHeadersObserved, turn.safetyBufferingEnabled)
 		turn.injectorArmed = true
-		turn.injector = newTurnAlertInjector(kind, text)
+		inj := newTurnAlertInjector(kind, text)
+		if inj != nil {
+			for id := range turn.commentaryItems {
+				inj.MarkCommentary(id, -1)
+			}
+			for idx := range turn.commentaryOutIdx {
+				inj.MarkCommentary("", idx)
+			}
+		}
+		turn.injector = inj
 		return turn.injector
 	}
 
@@ -662,6 +713,9 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 						turn.requestedModel = turn.sessionModel
 					}
 					turn.mu.Unlock()
+					if cleaned, modified := StripAlertsFromRequestJSON(payload); modified {
+						payload = cleaned
+					}
 				case "response.cancel":
 					turn.mu.Lock()
 					resetPerTurnLocked()
@@ -733,6 +787,37 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 						turn.responseModel = m
 						turn.mu.Unlock()
 					}
+				case "response.output_item.added":
+					if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(payload, "item.phase").String()), "commentary") {
+						itemID := strings.TrimSpace(gjson.GetBytes(payload, "item.id").String())
+						outIdx := -1
+						if oi := gjson.GetBytes(payload, "output_index"); oi.Exists() {
+							outIdx = int(oi.Int())
+						}
+						turn.mu.Lock()
+						if itemID != "" {
+							if turn.commentaryItems == nil {
+								turn.commentaryItems = map[string]bool{}
+							}
+							turn.commentaryItems[itemID] = true
+						}
+						if outIdx >= 0 {
+							if turn.commentaryOutIdx == nil {
+								turn.commentaryOutIdx = map[int]bool{}
+							}
+							turn.commentaryOutIdx[outIdx] = true
+						}
+						if turn.injector != nil {
+							turn.injector.MarkCommentary(itemID, outIdx)
+						}
+						turn.mu.Unlock()
+					}
+					turn.mu.Lock()
+					inj := turn.injector
+					turn.mu.Unlock()
+					if inj != nil && inj.Injected() {
+						extraFrames, outPayload = inj.ProcessEvent(payload)
+					}
 				case "response.output_text.done":
 					turn.mu.Lock()
 					inj := armInjectorLocked()
@@ -752,6 +837,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 						}
 					}
 					rec := TurnRecord{
+						AccountKey:             accountKey,
 						Transport:              "websocket",
 						Upstream:               p.upstream.Host,
 						Path:                   targetURL.Path,

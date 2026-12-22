@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +22,7 @@ import (
 )
 
 const (
-	appVersion        = "1.4.1"
+	appVersion        = "1.5.0"
 	defaultListenAddr = "127.0.0.1:18765"
 	officialUpstream  = "https://chatgpt.com/backend-api/codex"
 	openAIAPIUpstream = "https://api.openai.com/v1"
@@ -107,20 +108,29 @@ func saveWatchConfig(codexHome string, cfg watchConfig) error {
 
 func main() {
 	if len(os.Args) < 2 {
-		// Double-clicking the binary after install opens the standalone visual dashboard directly.
 		home := defaultCodexHome()
 		if _, err := os.Stat(filepath.Join(watchDir(home), "config.json")); err == nil {
-			if uiErr := runUI(nil); uiErr == nil {
-				return
+			if uiErr := runUI(nil); uiErr != nil {
+				fmt.Fprintf(os.Stderr, "打开状态看板失败: %v\n", uiErr)
+				pauseIfStandaloneConsole()
+				os.Exit(1)
 			}
+			return
 		}
-		printUsage()
-		os.Exit(1)
+		if err := runInteractiveWizard(); err != nil {
+			os.Exit(1)
+		}
+		return
 	}
 	sub := os.Args[1]
 	args := os.Args[2:]
 	var err error
 	switch sub {
+	case "wizard":
+		err = runInteractiveWizard()
+	case "autostart-launch":
+		hideOwnConsoleIfStandalone()
+		err = runAutostartLaunch(args)
 	case "ui", "open", "dashboard":
 		err = runUI(args)
 	case "proxy":
@@ -131,6 +141,12 @@ func main() {
 		err = runMCP(args)
 	case "status":
 		err = runStatus(args)
+	case "alerts":
+		err = runAlerts(args)
+	case "doctor":
+		err = runDoctor(args)
+	case "update":
+		err = runUpdate(args)
 	case "retest":
 		err = runRetest(args)
 	case "simulate":
@@ -159,21 +175,32 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Fprintf(os.Stderr, `codex-downgrade-watch v%s — 零额外消耗 Codex 降智被动检测插件
+	fmt.Fprintf(os.Stderr, `codex-downgrade-watch v%s — 纯代码零消耗 Codex 降智自动报警插件
 
 用法:
+  codex-downgrade-watch wizard    # 交互式一键安装向导（双击 exe 自动进入）
   codex-downgrade-watch ui        [--codex-home ~/.codex]  # 打开独立可视化检测小窗
-  codex-downgrade-watch proxy     [--codex-home ~/.codex] [--listen 127.0.0.1:18765] [--upstream official|https://...] [--state path] [--allow-remote]
-  codex-downgrade-watch daemon    <start|stop|status> [--codex-home ~/.codex]
-  codex-downgrade-watch mcp       [--codex-home ~/.codex] [--no-auto-proxy]
   codex-downgrade-watch status    [--codex-home ~/.codex] [--verbose] [--json] [--limit 10]
+  codex-downgrade-watch alerts    <on|off|status> [--codex-home ~/.codex]  # 开关对话内自动提醒
+  codex-downgrade-watch doctor    [--codex-home ~/.codex]  # 一键自检与排障
+  codex-downgrade-watch update    [--check] [--force]      # 一键校验并升级到最新版
   codex-downgrade-watch retest    [--codex-home ~/.codex]
   codex-downgrade-watch simulate  <downgraded|still|recovered|off> [--codex-home ~/.codex]
   codex-downgrade-watch clear     [--codex-home ~/.codex]
+  codex-downgrade-watch daemon    <start|stop|status> [--codex-home ~/.codex]
+  codex-downgrade-watch proxy     [--codex-home ~/.codex] [--listen 127.0.0.1:18765] [--upstream official|https://...] [--state path] [--allow-remote]
+  codex-downgrade-watch mcp       [--codex-home ~/.codex] [--no-auto-proxy]
   codex-downgrade-watch install   [--codex-home ~/.codex] [--upstream auto|official|openai-api|URL] [--listen 127.0.0.1:18765] [--no-route] [--daemon] [--autostart]
-  codex-downgrade-watch uninstall [--codex-home ~/.codex]
+  codex-downgrade-watch uninstall [--codex-home ~/.codex] [--purge]
   codex-downgrade-watch version
 `, appVersion)
+}
+
+func runAutostartLaunch(args []string) error {
+	fs := flag.NewFlagSet("autostart-launch", flag.ExitOnError)
+	codexHome := fs.String("codex-home", defaultCodexHome(), "Codex home directory")
+	_ = fs.Parse(args)
+	return startDaemon(*codexHome)
 }
 
 func resolveUpstreamPreset(v string) string {
@@ -261,6 +288,7 @@ func runProxy(args []string) error {
 	if err != nil {
 		return err
 	}
+	store.SetAppVersion(appVersion)
 	proxy, err := observer.NewProxy(upURL, store)
 	if err != nil {
 		return err
@@ -328,6 +356,7 @@ func runMCP(args []string) error {
 			fmt.Fprintf(os.Stderr, "[codex-downgrade-watch] state store init failed: %v\n", err)
 			return false
 		}
+		st.SetAppVersion(appVersion)
 		px, pErr := observer.NewProxy(cfg.UpstreamURL, st)
 		if pErr != nil {
 			_ = ln.Close()
@@ -490,6 +519,25 @@ func runStatus(args []string) error {
 		}
 		fmt.Println()
 	}
+	if snap.AccountCount > 1 && snap.ActiveAccountLabel != "" {
+		fmt.Printf("  当前账号: %s（已自动隔离 %d 个账号）\n", snap.ActiveAccountLabel, snap.AccountCount)
+	}
+	if snap.PlanType != "" || snap.Quota5hPercent != "" || snap.Quota7dPercent != "" {
+		var parts []string
+		if snap.PlanType != "" {
+			parts = append(parts, "套餐 "+snap.PlanType)
+		}
+		if snap.Quota5hPercent != "" {
+			parts = append(parts, "5h "+snap.Quota5hPercent+"%")
+		}
+		if snap.Quota7dPercent != "" {
+			parts = append(parts, "7d "+snap.Quota7dPercent+"%")
+		}
+		fmt.Printf("  配额参考: %s\n", strings.Join(parts, " · "))
+	}
+	if snap.InlineAlertsDisabled {
+		fmt.Printf("  提醒开关: 🔇 已静音（后台仍在检测；运行 `codex-downgrade-watch alerts on` 恢复提醒）\n")
+	}
 	if snap.DowngradeSince != "" && snap.OverallVerdict != observer.VerdictNormal {
 		if ts, err := time.Parse(time.RFC3339, snap.DowngradeSince); err == nil {
 			fmt.Printf("  已降智:   %s（自 %s 起）\n", observer.FormatHumanDuration(time.Since(ts)), formatLocalTime(snap.DowngradeSince))
@@ -592,6 +640,66 @@ func runUI(args []string) error {
 	return nil
 }
 
+func runAlerts(args []string) error {
+	action := "status"
+	flagArgs := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+		flagArgs = args[1:]
+	}
+	fs := flag.NewFlagSet("alerts", flag.ExitOnError)
+	codexHome := fs.String("codex-home", defaultCodexHome(), "Codex home directory")
+	_ = fs.Parse(flagArgs)
+
+	cfg := loadWatchConfig(*codexHome)
+	if action == "status" {
+		snap, err := observer.LoadSnapshot(cfg.StatePath)
+		if err == nil && snap != nil && snap.InlineAlertsDisabled {
+			fmt.Println("对话内自动提醒: 🔇 已静音（后台仍正常检测，仅不向回复末尾插字）")
+		} else {
+			fmt.Println("对话内自动提醒: 🔔 已开启（正常隐身，降智/恢复自动在回复底部提醒）")
+		}
+		return nil
+	}
+	var enabled bool
+	switch action {
+	case "on", "enable", "true", "1":
+		enabled = true
+	case "off", "disable", "mute", "false", "0":
+		enabled = false
+	default:
+		return fmt.Errorf("usage: codex-downgrade-watch alerts <on|off|status> [--codex-home ~/.codex]")
+	}
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	q := "false"
+	if enabled {
+		q = "true"
+	}
+	if resp, err := client.Post("http://"+cfg.ListenAddr+observer.ControlPrefix+"alerts?enabled="+q, "application/json", nil); err == nil {
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			printAlertsMsg(enabled)
+			return nil
+		}
+	}
+	st, err := observer.NewStateStore(cfg.StatePath, cfg.ListenAddr, cfg.UpstreamURL)
+	if err != nil {
+		return err
+	}
+	st.SetInlineAlertsEnabled(enabled)
+	printAlertsMsg(enabled)
+	return nil
+}
+
+func printAlertsMsg(enabled bool) {
+	if enabled {
+		fmt.Println("🔔 已开启 Codex 对话内自动提醒（正常隐身，降智/恢复自动报警）。")
+	} else {
+		fmt.Println("🔇 已静音 Codex 对话内提醒（后台仍零消耗检测，可随时在看板或用 `alerts on` 恢复）。")
+	}
+}
+
 func runRetest(args []string) error {
 	fs := flag.NewFlagSet("retest", flag.ExitOnError)
 	codexHome := fs.String("codex-home", defaultCodexHome(), "Codex home directory")
@@ -676,23 +784,85 @@ func runClear(args []string) error {
 	return nil
 }
 
+func pickListenAddr(preferred string) (string, bool) {
+	if proxyAlreadyAlive(preferred) {
+		return preferred, false
+	}
+	if ln, err := net.Listen("tcp", preferred); err == nil {
+		_ = ln.Close()
+		return preferred, false
+	}
+	host, _, err := net.SplitHostPort(preferred)
+	if err != nil || host == "" {
+		host = "127.0.0.1"
+	}
+	for port := 18766; port <= 18795; port++ {
+		cand := fmt.Sprintf("%s:%d", host, port)
+		if ln, lErr := net.Listen("tcp", cand); lErr == nil {
+			_ = ln.Close()
+			return cand, true
+		}
+	}
+	return preferred, false
+}
+
+func rotateConfigBackups(codexHome string, keep int) {
+	matches, err := filepath.Glob(filepath.Join(codexHome, "config.toml.bak-downgrade-watch-*"))
+	if err != nil || len(matches) <= keep {
+		return
+	}
+	sort.Strings(matches)
+	for _, old := range matches[:len(matches)-keep] {
+		_ = os.Remove(old)
+	}
+}
+
+func isUnderTempDir(dir string) bool {
+	absDir, err1 := filepath.Abs(dir)
+	absTmp, err2 := filepath.Abs(os.TempDir())
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	a := strings.ToLower(filepath.Clean(absDir))
+	t := strings.ToLower(filepath.Clean(absTmp))
+	return a == t || strings.HasPrefix(a, t+string(filepath.Separator))
+}
+
 func runInstall(args []string) error {
 	fs := flag.NewFlagSet("install", flag.ExitOnError)
 	codexHome := fs.String("codex-home", defaultCodexHome(), "Codex home directory")
 	listen := fs.String("listen", defaultListenAddr, "Local observer proxy listen address")
 	upstream := fs.String("upstream", "auto", "Upstream URL: auto|official|openai-api|https://...")
-	noRoute := fs.Bool("no-route", false, "Only install MCP + skill without rewriting Codex base_url")
+	noRoute := fs.Bool("no-route", false, "Only install native plugin without rewriting Codex base_url")
 	allowRemote := fs.Bool("allow-remote", false, "Allow binding to non-loopback address")
 	startBg := fs.Bool("daemon", false, "Immediately start detached background proxy daemon")
 	autostart := fs.Bool("autostart", false, "Register user-level OS login autostart for background proxy")
+	legacyMCP := fs.Bool("legacy-mcp", false, "Also write top-level [mcp_servers] block for older Codex CLI builds")
+	noPath := fs.Bool("no-path", false, "Do not add binary directory to user PATH")
+	noWelcome := fs.Bool("no-welcome", false, "Skip one-time activation confirmation banner on first normal reply")
 	_ = fs.Parse(args)
 
-	if err := validateListenAddr(*listen, *allowRemote); err != nil {
-		return err
-	}
+	explicit := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
 
 	home := *codexHome
 	wDir := watchDir(home)
+	existingCfg := loadWatchConfig(home)
+
+	listenAddr := *listen
+	portShifted := false
+	if !explicit["listen"] {
+		if existingCfg.ListenAddr != "" && existingCfg.ListenAddr != defaultListenAddr {
+			listenAddr = existingCfg.ListenAddr
+		} else {
+			listenAddr, portShifted = pickListenAddr(defaultListenAddr)
+		}
+	}
+
+	if err := validateListenAddr(listenAddr, *allowRemote); err != nil {
+		return err
+	}
+
 	dstBin := installedBinPath(home)
 	if err := os.MkdirAll(filepath.Dir(dstBin), 0o700); err != nil {
 		return err
@@ -711,11 +881,11 @@ func runInstall(args []string) error {
 		}
 	}
 
-	// Clean up legacy standalone skill dirs so the native plugin skill isn't duplicated.
+	// Clean up legacy standalone skill dirs so no stale skills linger.
 	_ = os.RemoveAll(filepath.Join(home, "skills", "codex-downgrade-watch"))
 	_ = os.RemoveAll(filepath.Join(home, "skills", "check-downgrade"))
 
-	// Register native Codex Desktop/CLI plugin (local marketplace + plugin cache + icon + skill + .mcp.json).
+	// Register native Codex Desktop/CLI plugin (local marketplace + plugin cache + icon + .mcp.json).
 	marketplaceDir, err := installNativeCodexPlugin(home, dstBin)
 	if err != nil {
 		return fmt.Errorf("install native codex plugin: %w", err)
@@ -723,12 +893,12 @@ func runInstall(args []string) error {
 
 	// Read existing config.toml cleanly without ever touching auth.json.
 	cfgPath := filepath.Join(home, "config.toml")
-	existingCfg := loadWatchConfig(home)
 	rawTomlBytes, _ := os.ReadFile(cfgPath)
 	rawToml := string(rawTomlBytes)
 	if len(rawTomlBytes) > 0 {
 		bakPath := cfgPath + ".bak-downgrade-watch-" + time.Now().Format("20060102-150405")
 		_ = os.WriteFile(bakPath, rawTomlBytes, 0o600)
+		rotateConfigBackups(home, 3)
 	}
 
 	activeProvider := detectTopLevelString(rawToml, "model_provider")
@@ -785,7 +955,7 @@ func runInstall(args []string) error {
 
 	newToml := rawToml
 	if !*noRoute {
-		localURL := localProxyURLForUpstream(*listen, targetUpstream)
+		localURL := localProxyURLForUpstream(listenAddr, targetUpstream)
 		if isCustomProvider {
 			newToml = rewriteProviderBaseURL(newToml, providerName, localURL)
 			modifiedOfficial = false
@@ -794,17 +964,23 @@ func runInstall(args []string) error {
 			modifiedOfficial = true
 		}
 	}
-	newToml = upsertMCPBlock(newToml, dstBin, home)
+	if *legacyMCP {
+		newToml = upsertMCPBlock(newToml, dstBin, home)
+	} else {
+		// Native plugin .mcp.json owns the MCP lifecycle cleanly with zero duplicate entries.
+		newToml = removeMCPBlock(newToml)
+	}
 	newToml = upsertPluginBlocks(newToml, marketplaceDir)
 
 	if err := os.WriteFile(cfgPath, []byte(newToml), 0o600); err != nil {
 		return fmt.Errorf("write config.toml: %w", err)
 	}
 
+	statePath := filepath.Join(wDir, "state.json")
 	newWatchCfg := watchConfig{
-		ListenAddr:            *listen,
+		ListenAddr:            listenAddr,
 		UpstreamURL:           targetUpstream,
-		StatePath:             filepath.Join(wDir, "state.json"),
+		StatePath:             statePath,
 		ProviderName:          providerName,
 		OriginalBaseURL:       origBaseURL,
 		OriginalOpenAIBaseURL: origOpenAIBaseURL,
@@ -816,11 +992,28 @@ func runInstall(args []string) error {
 		return err
 	}
 
+	// Arm a one-time gentle "上岗报到" banner on fresh installs (zero prior turns)
+	// so first-time users immediately know detection is live on their first normal reply.
+	if !*noWelcome {
+		prevSnap, prevErr := observer.LoadSnapshot(statePath)
+		if prevErr != nil || prevSnap == nil || (prevSnap.FrontierTurns == 0 && prevSnap.TotalObservedTurns == 0) {
+			if st, sErr := observer.NewStateStore(statePath, listenAddr, targetUpstream); sErr == nil {
+				st.SetAppVersion(appVersion)
+				st.ArmWelcome()
+			}
+		}
+	}
+
+	var pathNote string
+	if !*noPath && !isUnderTempDir(home) {
+		_, pathNote = ensureUserPath(filepath.Dir(dstBin))
+	}
+
 	if *autostart {
 		if err := installAutostart(home, dstBin); err != nil {
 			fmt.Fprintf(os.Stderr, "[警告] 注册开机自启失败: %v\n", err)
 		} else {
-			fmt.Printf("  开机自启: 已注册（用户级后台常驻）\n")
+			fmt.Printf("  开机自启: 已注册（无黑框后台静默自启）\n")
 		}
 	}
 	if *startBg {
@@ -829,13 +1022,19 @@ func runInstall(args []string) error {
 		}
 	}
 
-	fmt.Printf("安装完成（codex-downgrade-watch v%s，零额外探测消耗）:\n", appVersion)
+	fmt.Printf("安装完成（codex-downgrade-watch v%s，纯代码零额外消耗）:\n", appVersion)
 	fmt.Printf("  程序:     %s\n", dstBin)
+	if pathNote != "" {
+		fmt.Printf("  命令快捷: %s\n", pathNote)
+	}
 	fmt.Printf("  原生插件: %s（已在 Codex「插件」页注册并启用）\n", pluginFullID)
-	fmt.Printf("  上游转发: %s -> %s\n", localProxyURLForUpstream(*listen, targetUpstream), targetUpstream)
-	fmt.Printf("  状态面板: http://%s%sstatus\n", *listen, observer.ControlPrefix)
+	if portShifted {
+		fmt.Printf("  端口避让: 默认端口 18765 已被占用，已自动切换至 %s\n", listenAddr)
+	}
+	fmt.Printf("  上游转发: %s -> %s\n", localProxyURLForUpstream(listenAddr, targetUpstream), targetUpstream)
+	fmt.Printf("  状态面板: http://%s%sstatus\n", listenAddr, observer.ControlPrefix)
 	if !*startBg && !*autostart {
-		fmt.Printf("  提示:     多窗口关闭时 MCP 会自动接管端口；若希望彻底脱离窗口生命周期，推荐运行 `codex-downgrade-watch daemon start` 或重装时加 `--autostart`。\n")
+		fmt.Printf("  提示:     默认随 Codex 插件自动运行（不写开机注册表）；若希望完全后台常驻，可加 `--autostart`。\n")
 	}
 
 	if !isCustomProvider && strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) != "" && strings.EqualFold(*upstream, "auto") && origOpenAIBaseURL == "" {
@@ -850,6 +1049,7 @@ func runInstall(args []string) error {
 func runUninstall(args []string) error {
 	fs := flag.NewFlagSet("uninstall", flag.ExitOnError)
 	codexHome := fs.String("codex-home", defaultCodexHome(), "Codex home directory")
+	purge := fs.Bool("purge", false, "Also delete local state/logs/binaries and remove user PATH entry")
 	_ = fs.Parse(args)
 
 	home := *codexHome
@@ -887,7 +1087,21 @@ func runUninstall(args []string) error {
 	_ = os.RemoveAll(filepath.Join(home, "skills", "check-downgrade"))
 	_ = os.RemoveAll(filepath.Join(home, "skills", "codex-downgrade-watch"))
 
-	fmt.Printf("已还原 %s、移除 codex_downgrade_watch 插件与 MCP 配置。\n", cfgPath)
+	if *purge {
+		if !isUnderTempDir(home) {
+			removeUserPath(filepath.Dir(installedBinPath(home)))
+		}
+		wDir := watchDir(home)
+		for _, f := range []string{"config.json", "state.json", "proxy.log", "proxy.pid"} {
+			_ = os.Remove(filepath.Join(wDir, f))
+		}
+		_ = os.Remove(installedBinPath(home) + ".old")
+		_ = os.RemoveAll(wDir)
+		fmt.Printf("已彻底卸载：还原 %s、移除插件/PATH 并清理本地数据目录。\n", cfgPath)
+		return nil
+	}
+
+	fmt.Printf("已还原 %s 并移除 codex-downgrade-watch 插件配置（如需同时删除本地日志与程序，可追加 --purge）。\n", cfgPath)
 	return nil
 }
 

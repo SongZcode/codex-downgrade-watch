@@ -24,6 +24,13 @@ const pluginLogoSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 6
 // Codex Desktop's "Plugins / 插件" tab with pure-code auto-alerting (NO skill,
 // NO LLM tools, 0 prompt token overhead).
 func installNativeCodexPlugin(codexHome, binPath string) (string, error) {
+	return installNativeCodexPluginWithVersion(codexHome, binPath, appVersion)
+}
+
+func installNativeCodexPluginWithVersion(codexHome, binPath, ver string) (string, error) {
+	if ver == "" {
+		ver = appVersion
+	}
 	absHome, err := filepath.Abs(codexHome)
 	if err != nil {
 		absHome = codexHome
@@ -68,22 +75,22 @@ func installNativeCodexPlugin(codexHome, binPath string) (string, error) {
 	}
 
 	mpPluginDir := filepath.Join(mpRoot, "plugins", pluginName)
-	if err := writePluginBundle(mpPluginDir, absBin, absHome); err != nil {
+	if err := writePluginBundle(mpPluginDir, absBin, absHome, ver); err != nil {
 		return "", err
 	}
 
 	// Materialize into ~/.codex/plugins/cache/<marketplace>/<plugin>/<version>/
 	cacheParent := filepath.Join(absHome, "plugins", "cache", pluginMarketplaceName, pluginName)
 	_ = os.RemoveAll(cacheParent)
-	cacheDir := filepath.Join(cacheParent, appVersion)
-	if err := writePluginBundle(cacheDir, absBin, absHome); err != nil {
+	cacheDir := filepath.Join(cacheParent, ver)
+	if err := writePluginBundle(cacheDir, absBin, absHome, ver); err != nil {
 		return "", err
 	}
 
 	return mpRoot, nil
 }
 
-func writePluginBundle(rootDir, absBin, absHome string) error {
+func writePluginBundle(rootDir, absBin, absHome, ver string) error {
 	for _, sub := range []string{
 		filepath.Join(rootDir, ".codex-plugin"),
 		filepath.Join(rootDir, "assets"),
@@ -95,7 +102,7 @@ func writePluginBundle(rootDir, absBin, absHome string) error {
 
 	pluginManifest := map[string]any{
 		"name":        pluginName,
-		"version":     appVersion,
+		"version":     ver,
 		"description": "纯代码零消耗被动检测 Codex 降智：平时完全隐身，一降智自动在回复末尾亮警报，恢复自动报喜。",
 		"author": map[string]any{
 			"name": "SongZcode",
@@ -111,7 +118,7 @@ func writePluginBundle(rootDir, absBin, absHome string) error {
 			"logoDark":         "./assets/logo.svg",
 			"displayName":      "Codex 降智检测",
 			"shortDescription": "纯代码自动报警：平时隐身，降智/恢复自动在回复底部提醒（0 消耗）",
-			"longDescription":  "纯代码本地旁路监听，不带任何 AI 技能或模型工具定义，零提示词开销、零额外测试请求。正常时彻底隐身；一旦检测到账号被偷偷切到小模型，立即在 Codex 回复最底部自动亮起降智警报；几天后恢复正常时自动报喜。",
+			"longDescription":  "纯代码本地旁路监听，不带任何 AI 技能或模型工具定义，零提示词开销、零额外测试请求。正常时彻底隐身；一旦检测到账号被偷偷切到小模型，立即在 Codex 回复最底部自动亮起降智警报；几天后恢复正常时自动报喜。如需临时静音可在看板一键关闭提醒；卸载请运行 codex-downgrade-watch uninstall 自动还原直连。",
 			"developerName":    "SongZcode",
 			"category":         "Developer Tools",
 			"capabilities":     []string{"Read"},
