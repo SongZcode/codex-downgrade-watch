@@ -1,7 +1,7 @@
 {
   "name": "codex-downgrade-watch",
-  "version": "1.2.0",
-  "description": "Zero-extra-probe passive observer plugin for Codex: detects silent account-level routing to smaller models via x-codex-safety-buffering-enabled on HTTP SSE and WebSocket responses.",
+  "version": "1.2.1",
+  "description": "零额外消耗检测 Codex 有没有降智，几天后一键复测是否恢复。",
   "author": {
     "name": "SongZcode",
     "url": "https://github.com/SongZcode"
@@ -20,17 +20,22 @@
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "interface": {
-    "displayName": "Codex 降智检测（0 额外消耗）",
-    "shortDescription": "零额外探测请求被动检测 Codex 是否被静默路由到小模型",
-    "longDescription": "通过本地 127.0.0.1 透明 HTTP SSE / WebSocket 旁路监听（支持 zstd/br/gzip 压缩、流式大响应、多窗口自动接管与后台常驻守护），在不发起任何额外探测请求的前提下，实时读取 OpenAI 上游响应头与 WebSocket codex.response.metadata 帧中的 x-codex-safety-buffering-enabled 信号，准确区分正常旗舰模型、账号隐性降智、多号混合池与中转站未透传响应头。",
+    "logo": "./assets/logo.svg",
+    "logoDark": "./assets/logo.svg",
+    "displayName": "Codex 降智检测",
+    "shortDescription": "一眼看懂有没有降智、几天后是否恢复（0 额外消耗）",
+    "longDescription": "在本地 127.0.0.1 透明旁路监听正常对话，不发任何额外测试请求。用大白话告诉你现在有没有被偷偷切到小模型、已持续几天、几天后复测有没有恢复。",
     "developerName": "SongZcode",
     "category": "Developer Tools",
     "capabilities": [
       "Read"
     ],
+    "websiteURL": "https://github.com/SongZcode/codex-downgrade-watch",
+    "brandColor": "#059669",
     "defaultPrompt": [
-      "检查我当前的 Codex 有没有被降智路由到小模型",
-      "查看最近几轮 Codex 请求的响应头与降智检测记录"
-    ]
+      "我降智了吗？",
+      "帮我复测一下有没有恢复"
+    ],
+    "screenshots": []
   }
 }

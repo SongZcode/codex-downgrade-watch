@@ -1,0 +1,20 @@
+{
+  "name": "codex-downgrade-watch",
+  "interface": {
+    "displayName": "Codex 降智检测"
+  },
+  "plugins": [
+    {
+      "name": "codex-downgrade-watch",
+      "source": {
+        "source": "local",
+        "path": "."
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

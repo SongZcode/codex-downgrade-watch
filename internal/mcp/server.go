@@ -14,7 +14,7 @@ import (
 	"codex-downgrade-watch/internal/observer"
 )
 
-const ServerVersion = "1.2.0"
+const ServerVersion = "1.2.1"
 
 // Server implements a minimal zero-runtime-dependency MCP stdio server
 // (supporting both NDJSON and Content-Length framing for full Codex CLI / Desktop compatibility).

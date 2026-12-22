@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	appVersion        = "1.2.0"
+	appVersion        = "1.2.1"
 	defaultListenAddr = "127.0.0.1:18765"
 	officialUpstream  = "https://chatgpt.com/backend-api/codex"
 	openAIAPIUpstream = "https://api.openai.com/v1"
@@ -639,33 +639,14 @@ func runInstall(args []string) error {
 		}
 	}
 
-	// Install unified Codex skill (`check-downgrade`) and clean up legacy duplicate skill dir if any.
-	legacySkillDir := filepath.Join(home, "skills", "codex-downgrade-watch")
-	_ = os.RemoveAll(legacySkillDir)
+	// Clean up legacy standalone skill dirs so the native plugin skill isn't duplicated.
+	_ = os.RemoveAll(filepath.Join(home, "skills", "codex-downgrade-watch"))
+	_ = os.RemoveAll(filepath.Join(home, "skills", "check-downgrade"))
 
-	skillDir := filepath.Join(home, "skills", "check-downgrade")
-	if err := os.MkdirAll(skillDir, 0o700); err != nil {
-		return err
-	}
-	skillContent := strings.TrimSpace(`---
-name: check-downgrade
-description: 当用户问“我降智了吗”“有没有被切到小模型”“我的号恢复了吗”“帮我复测一下”时启用。直接给大白话结论，零额外探测消耗。
----
-
-# Codex 降智检测（check-downgrade）
-
-通过 MCP 工具 `+"`codex_downgrade_watch`"+` 直接读取本地检测结果，不发任何额外测试请求。
-
-## 回复原则（务必极简、说人话！）
-1. 调用 `+"`check_codex_downgrade_status`"+`（若用户明确要求复测是否恢复，先调用 `+"`start_codex_recovery_retest`"+` 并提示用户再发一句对话）。
-2. **只用 2~3 句大白话直接回答两件事**：
-   - **现在降智了没有**：正常 / 疑似降智（再聊 1 句确认）/ 已确认降智 / 中转站不支持检测 / 暂无记录。
-   - **持续与恢复情况**：如果降智过，告诉用户持续了多久、有没有恢复（有 `+"`recovered_at`"+` 就直接报喜）；如果 `+"`mixed_pool_warning`"+` 非空，顺手提醒一句“中转号池里可能混有降智号”。
-3. **除非用户主动追问技术原理**，否则**不要**堆砌 `+"`x-codex-safety-buffering-enabled`"+`、`+"`faster-model`"+`、`+"`reasoning_tokens`"+`、`+"`codex-auto-review`"+`、`+"`websocket`"+` 等技术参数。
-4. **不要**自行向模型发起额外探测请求。
-`) + "\n"
-	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(skillContent), 0o600); err != nil {
-		return err
+	// Register native Codex Desktop/CLI plugin (local marketplace + plugin cache + icon + skill + .mcp.json).
+	marketplaceDir, err := installNativeCodexPlugin(home, dstBin)
+	if err != nil {
+		return fmt.Errorf("install native codex plugin: %w", err)
 	}
 
 	// Read existing config.toml cleanly without ever touching auth.json.
@@ -742,6 +723,7 @@ description: 当用户问“我降智了吗”“有没有被切到小模型”�
 		}
 	}
 	newToml = upsertMCPBlock(newToml, dstBin, home)
+	newToml = upsertPluginBlocks(newToml, marketplaceDir)
 
 	if err := os.WriteFile(cfgPath, []byte(newToml), 0o600); err != nil {
 		return fmt.Errorf("write config.toml: %w", err)
@@ -777,7 +759,7 @@ description: 当用户问“我降智了吗”“有没有被切到小模型”�
 
 	fmt.Printf("安装完成（codex-downgrade-watch v%s，零额外探测消耗）:\n", appVersion)
 	fmt.Printf("  程序:     %s\n", dstBin)
-	fmt.Printf("  技能:     %s\n", filepath.Join(skillDir, "SKILL.md"))
+	fmt.Printf("  原生插件: %s（已在 Codex「插件」页注册并启用）\n", pluginFullID)
 	fmt.Printf("  上游转发: %s -> %s\n", localProxyURLForUpstream(*listen, targetUpstream), targetUpstream)
 	fmt.Printf("  状态面板: http://%s%sstatus\n", *listen, observer.ControlPrefix)
 	if !*startBg && !*autostart {
@@ -823,15 +805,17 @@ func runUninstall(args []string) error {
 		}
 	}
 	txt = removeMCPBlock(txt)
+	txt = removePluginBlocks(txt)
 	if err := os.WriteFile(cfgPath, []byte(txt), 0o600); err != nil {
 		return err
 	}
 
-	// Clean up installed skills cleanly.
+	// Clean up native plugin cache/marketplace and legacy skills cleanly.
+	removeNativeCodexPlugin(home)
 	_ = os.RemoveAll(filepath.Join(home, "skills", "check-downgrade"))
 	_ = os.RemoveAll(filepath.Join(home, "skills", "codex-downgrade-watch"))
 
-	fmt.Printf("已还原 %s、移除 codex_downgrade_watch MCP 与技能文件。\n", cfgPath)
+	fmt.Printf("已还原 %s、移除 codex_downgrade_watch 插件与 MCP 配置。\n", cfgPath)
 	return nil
 }
 

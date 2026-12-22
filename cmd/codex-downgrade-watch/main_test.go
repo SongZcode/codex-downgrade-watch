@@ -72,6 +72,13 @@ wire_api = "responses"
 	if got := detectProviderBaseURL(string(raw1), "my-relay"); got != "http://127.0.0.1:18765/api/v1" {
 		t.Fatalf("expected /api/v1 path preserved in local URL, got %q", got)
 	}
+	if !strings.Contains(string(raw1), "[marketplaces.codex-downgrade-watch]") ||
+		!strings.Contains(string(raw1), `[plugins."codex-downgrade-watch@codex-downgrade-watch"]`) {
+		t.Fatalf("expected native Codex marketplace + plugin blocks in config.toml:\n%s", string(raw1))
+	}
+	if _, err := os.Stat(filepath.Join(home, "plugins", "cache", pluginMarketplaceName, pluginName, appVersion, ".codex-plugin", "plugin.json")); err != nil {
+		t.Fatalf("expected cached native plugin bundle: %v", err)
+	}
 
 	// 2. Re-install with a DIFFERENT port 19999 -> must NOT loop back to 18765!
 	if err := runInstall([]string{"--codex-home", home, "--listen", "127.0.0.1:19999"}); err != nil {
@@ -86,7 +93,7 @@ wire_api = "responses"
 		t.Fatalf("expected updated local port 19999, got %q", got)
 	}
 
-	// 3. Uninstall restores exact original base_url and removes MCP & skill dir
+	// 3. Uninstall restores exact original base_url and removes MCP & native plugin
 	if err := runUninstall([]string{"--codex-home", home}); err != nil {
 		t.Fatal(err)
 	}
@@ -94,11 +101,11 @@ wire_api = "responses"
 	if got := detectProviderBaseURL(string(raw3), "my-relay"); got != "https://relay.example.com/api/v1" {
 		t.Fatalf("uninstall did not restore original base_url: got %q", got)
 	}
-	if strings.Contains(string(raw3), "codex_downgrade_watch") {
-		t.Fatalf("uninstall left MCP block behind:\n%s", string(raw3))
+	if strings.Contains(string(raw3), "codex_downgrade_watch") || strings.Contains(string(raw3), "codex-downgrade-watch") {
+		t.Fatalf("uninstall left MCP or plugin blocks behind:\n%s", string(raw3))
 	}
-	if _, err := os.Stat(filepath.Join(home, "skills", "check-downgrade")); !os.IsNotExist(err) {
-		t.Fatalf("uninstall should remove installed skill dir")
+	if _, err := os.Stat(filepath.Join(home, "plugins", "cache", pluginMarketplaceName)); !os.IsNotExist(err) {
+		t.Fatalf("uninstall should remove native plugin cache dir")
 	}
 }
 

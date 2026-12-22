@@ -389,3 +389,36 @@ func removeMCPBlock(tomlText string) string {
 	}
 	return strings.Join(out, "\n")
 }
+
+func upsertPluginBlocks(tomlText, marketplaceDir string) string {
+	cleaned := strings.TrimRight(removePluginBlocks(tomlText), "\r\n")
+	block := fmt.Sprintf(
+		"\n\n[marketplaces.%s]\nsource_type = \"local\"\nsource = %q\n\n[plugins.%q]\nenabled = true\n",
+		pluginMarketplaceName, marketplaceDir, pluginFullID,
+	)
+	if cleaned == "" {
+		return strings.TrimLeft(block, "\n")
+	}
+	return cleaned + block
+}
+
+func removePluginBlocks(tomlText string) string {
+	lines := normalizeLines(tomlText)
+	out := make([]string, 0, len(lines))
+	skip := false
+	for _, line := range lines {
+		if segs, _, isTbl := parseTOMLTableHeader(line); isTbl {
+			isOurMarketplace := len(segs) >= 2 && segs[0] == "marketplaces" && segs[1] == pluginMarketplaceName
+			isOurPlugin := len(segs) >= 2 && segs[0] == "plugins" && segs[1] == pluginFullID
+			if isOurMarketplace || isOurPlugin {
+				skip = true
+				continue
+			}
+			skip = false
+		}
+		if !skip {
+			out = append(out, line)
+		}
+	}
+	return strings.Join(out, "\n")
+}
