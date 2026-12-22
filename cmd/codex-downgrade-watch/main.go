@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	appVersion        = "1.4.0"
+	appVersion        = "1.4.1"
 	defaultListenAddr = "127.0.0.1:18765"
 	officialUpstream  = "https://chatgpt.com/backend-api/codex"
 	openAIAPIUpstream = "https://api.openai.com/v1"

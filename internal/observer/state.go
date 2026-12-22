@@ -365,29 +365,15 @@ func (s *StateStore) PeekAlertForTurn(model, upstreamHost string, metadataObserv
 	}
 	projectedMisses++
 
-	// Case B1: Already known downgraded AND initial alarm was already displayed before ->
-	// remind at most once per 24h (or when in explicit Retesting mode).
+	// Case B1: Already known downgraded AND initial full alarm was already displayed ->
+	// show a compact 1-line red tag on every subsequent downgraded turn so the user
+	// never mistakenly assumes the account recovered.
 	if s.snapshot.DowngradeSince != "" && s.snapshot.LastAlertedAt != "" {
-		shouldRemind := s.snapshot.Retesting
-		if !shouldRemind {
-			if lastAlert, err := time.Parse(time.RFC3339, s.snapshot.LastAlertedAt); err == nil && now.Sub(lastAlert) >= DowngradeAlertRepeat {
-				shouldRemind = true
-			}
-		}
-		if !shouldRemind {
-			return AlertNone, ""
-		}
-		dur := ""
-		sinceLabel := ""
+		dur := "不到 1 分钟"
 		if ts, err := time.Parse(time.RFC3339, s.snapshot.DowngradeSince); err == nil {
 			dur = FormatHumanDuration(now.Sub(ts))
-			sinceLabel = formatLocalShortTime(ts)
 		}
-		return AlertStillDown, fmt.Sprintf(
-			"\n\n---\n> 🔴 **【仍未恢复】当前账号已持续降智 %s**（自 %s 起）。刚才复测仍落在小模型上，建议继续观察。",
-			firstNonEmpty(dur, "一段时间"),
-			firstNonEmpty(sinceLabel, s.snapshot.DowngradeSince),
-		)
+		return AlertStillDown, fmt.Sprintf("\n\n> 🔴 *仍处于降智状态（已持续 %s）*", dur)
 	}
 
 	// Case B2: Newly confirmed downgrade (reaches 2 consecutive misses, or deferred from a tool-call turn)!

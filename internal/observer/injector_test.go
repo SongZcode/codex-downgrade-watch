@@ -150,19 +150,21 @@ func TestInlineAlert_HTTPFullLifecycle_DowngradeDeferSpamThrottleAndRecover(t *t
 		t.Fatalf("missing response.completed")
 	}
 
-	// 5. Next downgraded reply 5 minutes later -> anti-spam suppresses duplicate alert!
+	// 5. Next downgraded reply 5 minutes later -> shows compact 1-line red footer tag (never silently misleads user)!
 	now = now.Add(5 * time.Minute)
-	rawSuppressed := call()
-	if strings.Contains(rawSuppressed, "【降智警报】") || strings.Contains(rawSuppressed, "【仍未恢复】") {
-		t.Fatalf("expected anti-spam suppression within 24h: %s", rawSuppressed)
+	rawSubseq := call()
+	deltasSubseq := assertMonotonicSSE(t, rawSubseq)
+	subseqText := strings.Join(deltasSubseq, "")
+	if !strings.Contains(subseqText, "仍处于降智状态") || !strings.Contains(subseqText, "6 分钟") {
+		t.Fatalf("expected compact 1-line downgraded footer tag on subsequent turn, got %q", subseqText)
 	}
 
-	// 6. 3 days later, STILL downgraded -> reminds once with duration!
+	// 6. 3 days later, STILL downgraded -> compact 1-line tag shows 3-day duration!
 	now = now.Add(72 * time.Hour)
 	rawStill := call()
 	deltasStill := assertMonotonicSSE(t, rawStill)
-	if !strings.Contains(strings.Join(deltasStill, ""), "【仍未恢复】") || !strings.Contains(strings.Join(deltasStill, ""), "3 天") {
-		t.Fatalf("expected 3-day still-downgraded reminder, got %q", strings.Join(deltasStill, ""))
+	if !strings.Contains(strings.Join(deltasStill, ""), "仍处于降智状态") || !strings.Contains(strings.Join(deltasStill, ""), "3 天") {
+		t.Fatalf("expected 3-day still-downgraded tag, got %q", strings.Join(deltasStill, ""))
 	}
 
 	// 7. 1 hour later, account RECOVERS -> injects celebration alert once!
