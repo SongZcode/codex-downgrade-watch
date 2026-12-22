@@ -19,8 +19,9 @@ try {
     Invoke-WebRequest -Uri "$BaseUrl/$Asset" -OutFile $BinPath -UseBasicParsing
 
     try {
-        $SumsRaw = (Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -UseBasicParsing).Content
-        $Line = ($SumsRaw -split "`n") | Where-Object { $_ -match "\s+\*?$([regex]::Escape($Asset))\s*$" } | Select-Object -First 1
+        $SumsResp = Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -UseBasicParsing
+        $SumsRaw = if ($SumsResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($SumsResp.Content) } else { [string]$SumsResp.Content }
+        $Line = ($SumsRaw -split "`r?`n") | Where-Object { $_ -match "\s+\*?$([regex]::Escape($Asset))\s*$" } | Select-Object -First 1
         if ($Line) {
             $WantHash = ($Line.Trim() -split "\s+")[0].ToLowerInvariant()
             $GotHash = (Get-FileHash -Path $BinPath -Algorithm SHA256).Hash.ToLowerInvariant()
