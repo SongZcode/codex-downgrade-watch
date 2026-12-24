@@ -42,25 +42,28 @@ SUMS_PATH="${TMP_DIR}/SHA256SUMS.txt"
 echo "正在下载最新版 codex-downgrade-watch (${ASSET})..."
 curl -fsSL "${BASE_URL}/${ASSET}" -o "$BIN_PATH"
 
-if curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$SUMS_PATH" 2>/dev/null; then
-  WANT_HASH="$(awk -v f="$ASSET" '$2 == f || $2 == "*"f {print tolower($1); exit}' "$SUMS_PATH")"
-  if [ -n "$WANT_HASH" ]; then
-    if command -v sha256sum >/dev/null 2>&1; then
-      GOT_HASH="$(sha256sum "$BIN_PATH" | awk '{print tolower($1)}')"
-    elif command -v shasum >/dev/null 2>&1; then
-      GOT_HASH="$(shasum -a 256 "$BIN_PATH" | awk '{print tolower($1)}')"
-    else
-      GOT_HASH=""
-    fi
-    if [ -n "$GOT_HASH" ] && [ "$GOT_HASH" != "$WANT_HASH" ]; then
-      echo "SHA256 校验失败（预期 ${WANT_HASH}，实际 ${GOT_HASH}），已中止安装。" >&2
-      exit 1
-    fi
-    if [ -n "$GOT_HASH" ]; then
-      echo "SHA256 校验通过 (${GOT_HASH%"${GOT_HASH#????????????}"}...) "
-    fi
-  fi
+if ! curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "$SUMS_PATH"; then
+  echo "无法获取 SHA256SUMS.txt 进行完整性校验，已中止安装。" >&2
+  exit 1
 fi
+WANT_HASH="$(awk -v f="$ASSET" '$2 == f || $2 == "*"f {print tolower($1); exit}' "$SUMS_PATH")"
+if [ -z "$WANT_HASH" ]; then
+  echo "SHA256SUMS.txt 未包含 ${ASSET} 的校验值，已中止安装。" >&2
+  exit 1
+fi
+if command -v sha256sum >/dev/null 2>&1; then
+  GOT_HASH="$(sha256sum "$BIN_PATH" | awk '{print tolower($1)}')"
+elif command -v shasum >/dev/null 2>&1; then
+  GOT_HASH="$(shasum -a 256 "$BIN_PATH" | awk '{print tolower($1)}')"
+else
+  echo "系统缺少 sha256sum / shasum，无法校验安装包完整性，已中止安装。" >&2
+  exit 1
+fi
+if [ "$GOT_HASH" != "$WANT_HASH" ]; then
+  echo "SHA256 校验失败（预期 ${WANT_HASH}，实际 ${GOT_HASH}），已中止安装。" >&2
+  exit 1
+fi
+echo "SHA256 校验通过 (${GOT_HASH%"${GOT_HASH#????????????}"}...) "
 
 chmod +x "$BIN_PATH"
 

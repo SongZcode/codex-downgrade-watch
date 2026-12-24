@@ -413,13 +413,14 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ce := strings.TrimSpace(resp.Header.Get("Content-Encoding"))
 	// The ChatGPT OAuth endpoint also serves Responses SSE as text/plain.
-	// Check the payload prefix so a JSON body is never rewritten as SSE.
+	// Check the payload prefix (ignoring leading UTF-8 BOM / whitespace) so a JSON body is never rewritten as SSE.
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
 	if shouldSniff && !isSSE && (contentType == "" || strings.HasPrefix(contentType, "text/plain")) &&
 		(ce == "" || strings.EqualFold(ce, "identity")) {
 		buf := bufio.NewReader(resp.Body)
-		head, _ := buf.Peek(6)
-		if bytes.HasPrefix(head, []byte("event:")) || bytes.HasPrefix(head, []byte("data:")) || bytes.HasPrefix(head, []byte(":")) {
+		head, _ := buf.Peek(32)
+		trimmedHead := bytes.TrimLeft(head, "\xef\xbb\xbf \t\r\n")
+		if bytes.HasPrefix(trimmedHead, []byte("event:")) || bytes.HasPrefix(trimmedHead, []byte("data:")) || bytes.HasPrefix(trimmedHead, []byte(":")) {
 			isSSE = true
 			record.Transport = "http_sse"
 		}
@@ -427,9 +428,16 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	inline := shouldSniff && !info.structured && isSSE
 	if inline && ce != "" && !strings.EqualFold(ce, "identity") {
-		// Preserve the upstream compression when no notice is pending.
-		k, _ := p.store.peekAlert(record)
-		inline = k != AlertNone && !strings.Contains(ce, ",")
+		// Preserve transparent upstream compression on already-confirmed healthy
+		// turns when no notice is pending, while still streaming-decompressing
+		// compressed SSE whenever headers have not confirmed SignalOn (so late
+		// SSE metadata/model_mismatch/missing-signal alerts are never missed).
+		if p.store.InlineAlertsDisabled() || strings.Contains(ce, ",") {
+			inline = false
+		} else if record.Signal == SignalOn {
+			k, _ := p.store.peekAlert(record)
+			inline = k != AlertNone
+		}
 	}
 	copyHTTPHeaders(w.Header(), resp.Header, hopByHopHTTPHeaders)
 	var httpAlertBody io.Reader
@@ -566,10 +574,20 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	upConn.SetReadLimit(maxWSMessageBytes)
 
 	respHeaders := http.Header{}
+	var (
+		handshakeTurnState bool
+		handshakePlanType  string
+		handshakeQuota5h   string
+		handshakeQuota7d   string
+	)
 	if upResp != nil {
 		if upResp.Body != nil {
 			_ = upResp.Body.Close()
 		}
+		handshakeTurnState = strings.TrimSpace(upResp.Header.Get("X-Codex-Turn-State")) != ""
+		handshakePlanType = strings.TrimSpace(upResp.Header.Get(HeaderPlanType))
+		handshakeQuota5h = strings.TrimSpace(upResp.Header.Get(HeaderPrimaryUsedPercent))
+		handshakeQuota7d = strings.TrimSpace(upResp.Header.Get(HeaderSecondaryUsedPercent))
 		for k, vals := range upResp.Header {
 			lk := strings.ToLower(k)
 			if hopByHopWSHeaders[lk] {
@@ -685,8 +703,20 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					resetPerTurnLocked()
 					turn.active = !info.warmup && isResponsesTurnPath(targetURL.Path)
 					turn.structured = info.structured
-					turn.record = TurnRecord{AccountKey: accountKey, Transport: "websocket", Upstream: p.upstream.Host, Path: targetURL.Path, HTTPStatus: 101,
-						RequestedModel: firstNonEmpty(info.model, turn.sessionModel), ReasoningEffort: info.effort, TurnKey: info.turnKey}
+					turn.record = TurnRecord{
+						AccountKey:        accountKey,
+						Transport:         "websocket",
+						Upstream:          p.upstream.Host,
+						Path:              targetURL.Path,
+						HTTPStatus:        101,
+						RequestedModel:    firstNonEmpty(info.model, turn.sessionModel),
+						ReasoningEffort:   info.effort,
+						TurnKey:           info.turnKey,
+						TurnStateObserved: handshakeTurnState,
+						PlanType:          handshakePlanType,
+						Quota5hPercent:    handshakeQuota5h,
+						Quota7dPercent:    handshakeQuota7d,
+					}
 					turn.mu.Unlock()
 					if cleaned, modified := StripAlertsFromRequestJSON(payload); modified {
 						payload = cleaned
@@ -734,6 +764,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				turn.mu.Lock()
 				if generation != turn.generation {
 					out = tail.release()
+					tail.reset()
 					generation = turn.generation
 				}
 				event := replyEvent{payload, payload}
@@ -754,7 +785,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 							rec.Quota7dPercent = v
 						}
 					case "response.output_item.added", "response.output_item.done":
-						if intermediateItem(gjson.GetBytes(payload, "item")) {
+						if isPendingToolCall(gjson.GetBytes(payload, "item")) {
 							turn.toolStep = true
 						}
 					}
@@ -762,18 +793,21 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					switch et {
 					case "response.completed", "response.done":
 						resp := gjson.GetBytes(payload, "response")
-						if successfulStatus(resp.Get("status").String()) && !turn.toolStep && !hasToolStep(resp) {
+						if successfulStatus(resp.Get("status").String()) && !turn.toolStep && !isIntermediateOnlyResponse(resp) {
 							rec.OutputTokens = int(resp.Get("usage.output_tokens").Int())
 							rec.ReasoningTokens = int(resp.Get("usage.output_tokens_details.reasoning_tokens").Int())
 							injector = p.store.finishReply(*rec, len(tail.pending) > 0)
+							tail.applyCommentaryTo(injector)
 						}
 						out = append(out, tail.release()...)
+						tail.reset()
 						resetPerTurnLocked()
 					case "response.failed", "response.cancelled", "response.canceled", "response.incomplete", "error":
 						if et == "error" || et == "response.failed" {
 							p.store.observeEffortError(*rec, payload)
 						}
 						out = append(out, tail.release()...)
+						tail.reset()
 						resetPerTurnLocked()
 					}
 				}

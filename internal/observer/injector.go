@@ -381,8 +381,51 @@ type replyEvent struct {
 }
 
 type replyTail struct {
-	pending []replyEvent
-	size    int
+	pending          []replyEvent
+	size             int
+	commentaryItems  map[string]bool
+	commentaryOutIdx map[int]bool
+}
+
+func (t *replyTail) markCommentary(itemID string, outIdx int) {
+	if itemID != "" {
+		if t.commentaryItems == nil {
+			t.commentaryItems = map[string]bool{}
+		}
+		t.commentaryItems[itemID] = true
+	}
+	if outIdx >= 0 {
+		if t.commentaryOutIdx == nil {
+			t.commentaryOutIdx = map[int]bool{}
+		}
+		t.commentaryOutIdx[outIdx] = true
+	}
+}
+
+func (t *replyTail) isCommentaryEvent(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	itemID := strings.TrimSpace(gjson.GetBytes(data, "item_id").String())
+	if itemID != "" && t.commentaryItems[itemID] {
+		return true
+	}
+	if oi := gjson.GetBytes(data, "output_index"); oi.Exists() && t.commentaryOutIdx[int(oi.Int())] {
+		return true
+	}
+	return false
+}
+
+func (t *replyTail) applyCommentaryTo(inj *turnAlertInjector) {
+	if inj == nil {
+		return
+	}
+	for id := range t.commentaryItems {
+		inj.MarkCommentary(id, -1)
+	}
+	for idx := range t.commentaryOutIdx {
+		inj.MarkCommentary("", idx)
+	}
 }
 
 func canAppendNotice(data []byte) bool {
@@ -396,16 +439,29 @@ func canAppendNotice(data []byte) bool {
 
 func (t *replyTail) release() []replyEvent {
 	out := t.pending
-	*t = replyTail{}
+	t.pending = nil
+	t.size = 0
 	return out
 }
 
+func (t *replyTail) reset() {
+	*t = replyTail{}
+}
+
 func (t *replyTail) push(event replyEvent, typ string, allow bool) []replyEvent {
+	if typ == "response.output_item.added" && gjson.GetBytes(event.data, "item.phase").String() == "commentary" {
+		itemID := strings.TrimSpace(gjson.GetBytes(event.data, "item.id").String())
+		outIdx := -1
+		if oi := gjson.GetBytes(event.data, "output_index"); oi.Exists() {
+			outIdx = int(oi.Int())
+		}
+		t.markCommentary(itemID, outIdx)
+	}
 	if !allow || typ == "response.output_text.delta" || typ == "response.output_item.added" ||
 		len(t.pending) >= 32 || t.size+len(event.raw) > maxSSELineBytes {
 		return append(t.release(), event)
 	}
-	if len(t.pending) == 0 && (typ != "response.output_text.done" || !canAppendNotice(event.data)) {
+	if len(t.pending) == 0 && (typ != "response.output_text.done" || t.isCommentaryEvent(event.data) || !canAppendNotice(event.data)) {
 		return []replyEvent{event}
 	}
 	t.pending = append(t.pending, event)
@@ -471,6 +527,7 @@ func streamHTTPAlertSSE(w http.ResponseWriter, src io.Reader, sniffer *sseLineSn
 						rec := result.Record
 						rec.OutputTokens, rec.ReasoningTokens = result.OutputTokens, result.ReasoningTokens
 						inj = store.finishReply(rec, len(tail.pending) > 0)
+						tail.applyCommentaryTo(inj)
 					}
 					out = append(out, tail.release()...)
 				}

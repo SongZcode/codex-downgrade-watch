@@ -246,7 +246,8 @@ func (s *sseLineSniffer) flushLine() {
 	case "response.metadata", "codex.response.metadata":
 		s.res.Record.absorbEvent([]byte(payload))
 	case "response.output_item.added", "response.output_item.done":
-		if intermediateItem(gjson.Get(payload, "item")) {
+		item := gjson.Get(payload, "item")
+		if isPendingToolCall(item) {
 			s.res.ToolStep = true
 		}
 	case "response.created":

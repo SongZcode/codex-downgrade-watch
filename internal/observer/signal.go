@@ -213,15 +213,49 @@ func (s *StateStore) classifyLocked(r *TurnRecord) {
 
 func successfulStatus(s string) bool { return s == "" || s == "completed" }
 
-func intermediateItem(item gjson.Result) bool {
+func isPendingToolCall(item gjson.Result) bool {
 	t := item.Get("type").String()
-	return strings.HasSuffix(t, "_call") || t == "mcp_list_tools" || t == "mcp_approval_request" || item.Get("phase").String() == "commentary"
+	switch t {
+	case "web_search_call", "file_search_call", "code_interpreter_call", "image_generation_call":
+		// Server-executed built-in tools complete within the same Responses turn
+		// and are normally followed by a final assistant message.
+		return false
+	}
+	return strings.HasSuffix(t, "_call") || t == "mcp_list_tools" || t == "mcp_approval_request"
+}
+
+func isCommentaryItem(item gjson.Result) bool {
+	return item.Get("type").String() == "message" && item.Get("phase").String() == "commentary"
+}
+
+// isIntermediateOnlyResponse reports whether a completed response contains only
+// intermediate steps (client tool calls or commentary without a final assistant
+// message) and should therefore not be counted as a user-facing final turn.
+func isIntermediateOnlyResponse(response gjson.Result) bool {
+	hasPendingTool := false
+	hasCommentary := false
+	hasFinalMessage := false
+	response.Get("output").ForEach(func(_, item gjson.Result) bool {
+		if isPendingToolCall(item) {
+			hasPendingTool = true
+		}
+		if item.Get("type").String() == "message" {
+			if item.Get("phase").String() == "commentary" {
+				hasCommentary = true
+			} else {
+				hasFinalMessage = true
+			}
+		}
+		return true
+	})
+	if hasPendingTool {
+		return true
+	}
+	return hasCommentary && !hasFinalMessage
 }
 
 func hasToolStep(response gjson.Result) bool {
-	found := false
-	response.Get("output").ForEach(func(_, item gjson.Result) bool { found = intermediateItem(item); return !found })
-	return found
+	return isIntermediateOnlyResponse(response)
 }
 
 // A rejected reasoning parameter is a request compatibility error. In

@@ -1,6 +1,6 @@
 {
   "name": "codex-downgrade-watch",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "被动观察 Codex 的安全缓冲字段和模型名称，不发送额外测试请求。",
   "author": {
     "name": "SongZcode",

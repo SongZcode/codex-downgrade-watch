@@ -132,20 +132,30 @@ func runUpdate(args []string) error {
 	binURL := baseDownload + "/" + wantAsset
 	sumsURL := baseDownload + "/SHA256SUMS.txt"
 
-	// Download SHA256SUMS.txt first for integrity verification.
+	// Download SHA256SUMS.txt first for mandatory integrity verification (fail-closed).
 	var expectedHash string
-	if sResp, sErr := client.Get(sumsURL); sErr == nil {
-		if sResp.StatusCode == http.StatusOK {
-			rawSums, _ := io.ReadAll(io.LimitReader(sResp.Body, 128*1024))
-			for _, line := range strings.Split(string(rawSums), "\n") {
-				fields := strings.Fields(line)
-				if len(fields) >= 2 && strings.TrimPrefix(fields[1], "*") == wantAsset {
-					expectedHash = strings.ToLower(fields[0])
-					break
-				}
-			}
-		}
+	sResp, sErr := client.Get(sumsURL)
+	if sErr != nil {
+		return fmt.Errorf("无法获取 SHA256SUMS.txt 进行完整性校验（已中止升级）: %w", sErr)
+	}
+	if sResp.StatusCode != http.StatusOK {
 		_ = sResp.Body.Close()
+		return fmt.Errorf("SHA256SUMS.txt 返回 HTTP %d（Release 资产可能仍在构建中，已中止升级）", sResp.StatusCode)
+	}
+	rawSums, readErr := io.ReadAll(io.LimitReader(sResp.Body, 128*1024))
+	_ = sResp.Body.Close()
+	if readErr != nil {
+		return fmt.Errorf("读取 SHA256SUMS.txt 失败（已中止升级）: %w", readErr)
+	}
+	for _, line := range strings.Split(string(rawSums), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && strings.TrimPrefix(fields[1], "*") == wantAsset {
+			expectedHash = strings.ToLower(fields[0])
+			break
+		}
+	}
+	if expectedHash == "" {
+		return fmt.Errorf("SHA256SUMS.txt 未包含 %s 的校验值（已中止升级）", wantAsset)
 	}
 
 	fmt.Printf("正在下载 %s ...\n", wantAsset)
@@ -208,10 +218,13 @@ func runUpdate(args []string) error {
 	}
 
 	if wasRunning {
-		_ = stopDaemon(home)
-		time.Sleep(300 * time.Millisecond)
-		if err := startDaemon(home); err != nil {
-			fmt.Fprintf(os.Stderr, "[提示] 自动重启后台代理失败（可手动运行 `codex-downgrade-watch daemon start`）: %v\n", err)
+		if stopErr := stopDaemon(home); stopErr != nil {
+			fmt.Fprintf(os.Stderr, "[提示] 当前代理由 Codex 托管或无法自动停止 (%v)，请完全退出并重启 Codex 即可切换到 %s。\n", stopErr, latest)
+		} else {
+			time.Sleep(300 * time.Millisecond)
+			if err := startDaemon(home); err != nil {
+				fmt.Fprintf(os.Stderr, "[提示] 自动重启后台代理失败（可手动运行 `codex-downgrade-watch daemon start`）: %v\n", err)
+			}
 		}
 	}
 

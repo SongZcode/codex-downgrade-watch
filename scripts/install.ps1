@@ -18,21 +18,18 @@ try {
     Write-Host "正在下载最新版 codex-downgrade-watch ($Asset)..." -ForegroundColor Cyan
     Invoke-WebRequest -Uri "$BaseUrl/$Asset" -OutFile $BinPath -UseBasicParsing
 
-    try {
-        $SumsResp = Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -UseBasicParsing
-        $SumsRaw = if ($SumsResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($SumsResp.Content) } else { [string]$SumsResp.Content }
-        $Line = ($SumsRaw -split "`r?`n") | Where-Object { $_ -match "\s+\*?$([regex]::Escape($Asset))\s*$" } | Select-Object -First 1
-        if ($Line) {
-            $WantHash = ($Line.Trim() -split "\s+")[0].ToLowerInvariant()
-            $GotHash = (Get-FileHash -Path $BinPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            if ($GotHash -ne $WantHash) {
-                throw "SHA256 校验失败（预期 $WantHash，实际 $GotHash），已中止安装。"
-            }
-            Write-Host "SHA256 校验通过 ($($GotHash.Substring(0,12))...)" -ForegroundColor Green
-        }
-    } catch {
-        if ($_.Exception.Message -like "*SHA256 校验失败*") { throw }
+    $SumsResp = Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -UseBasicParsing
+    $SumsRaw = if ($SumsResp.Content -is [byte[]]) { [System.Text.Encoding]::UTF8.GetString($SumsResp.Content) } else { [string]$SumsResp.Content }
+    $Line = ($SumsRaw -split "`r?`n") | Where-Object { $_ -match "\s+\*?$([regex]::Escape($Asset))\s*$" } | Select-Object -First 1
+    if (-not $Line) {
+        throw "SHA256SUMS.txt 未包含 $Asset 的校验值，已中止安装。"
     }
+    $WantHash = ($Line.Trim() -split "\s+")[0].ToLowerInvariant()
+    $GotHash = (Get-FileHash -Path $BinPath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($GotHash -ne $WantHash) {
+        throw "SHA256 校验失败（预期 $WantHash，实际 $GotHash），已中止安装。"
+    }
+    Write-Host "SHA256 校验通过 ($($GotHash.Substring(0,12))...)" -ForegroundColor Green
 
     $InstallArgs = @("install", "--daemon")
     if ($env:CDW_AUTOSTART -eq "1" -or $env:CDW_AUTOSTART -eq "true") {

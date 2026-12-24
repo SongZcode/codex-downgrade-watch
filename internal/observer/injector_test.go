@@ -150,10 +150,10 @@ func TestInlineAlert_HTTPFullLifecycle_SkipToolsThrottleAndRecover(t *testing.T)
 		t.Fatalf("missing response.completed")
 	}
 
-	// Repeated misses do not spam replies.
+	// Repeated misses show the compact 1-line ongoing red footer until recovered.
 	advance(5 * time.Minute)
-	if got := strings.Join(assertMonotonicSSE(t, call()), ""); got != "Hello world" {
-		t.Fatalf("extra alert on later turn: %q", got)
+	if got := strings.Join(assertMonotonicSSE(t, call()), ""); !strings.Contains(got, "仍处于降智状态（已持续 7 分钟）") {
+		t.Fatalf("expected compact ongoing red footer on later miss turn, got: %q", got)
 	}
 
 	// After expiry we need two fresh observations.

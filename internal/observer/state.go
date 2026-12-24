@@ -54,6 +54,7 @@ const (
 	AlertNone            AlertKind = ""
 	AlertWelcome         AlertKind = "welcome"
 	AlertMissing         AlertKind = "signal_missing"
+	AlertStillMissing    AlertKind = "signal_still_missing"
 	AlertModelMismatch   AlertKind = "model_mismatch"
 	AlertRecovered       AlertKind = "recovered"
 	AlertUnverifiedRelay AlertKind = "unverified_relay"
@@ -121,6 +122,7 @@ type AccountState struct {
 	LastSignalMissingSince  string    `json:"last_signal_missing_since,omitempty"`
 	LastAlertedAt           string    `json:"last_alerted_at,omitempty"`
 	LastAlertKind           AlertKind `json:"last_alert_kind,omitempty"`
+	PendingRecoveryNotice   bool      `json:"pending_recovery_notice,omitempty"`
 	Retesting               bool      `json:"retesting,omitempty"`
 	RetestRequestedAt       string    `json:"retest_requested_at,omitempty"`
 
@@ -161,6 +163,7 @@ type StateSnapshot struct {
 	LastSignalMissingSince  string    `json:"last_signal_missing_since,omitempty"`
 	LastAlertedAt           string    `json:"last_alerted_at,omitempty"`
 	LastAlertKind           AlertKind `json:"last_alert_kind,omitempty"`
+	PendingRecoveryNotice   bool      `json:"pending_recovery_notice,omitempty"`
 	Retesting               bool      `json:"retesting,omitempty"`
 	RetestRequestedAt       string    `json:"retest_requested_at,omitempty"`
 	PendingSimulation       string    `json:"pending_simulation,omitempty"` // "", "downgraded", "still", "recovered"
@@ -294,7 +297,7 @@ func IsFrontierSafetyBufferedModel(model string) bool {
 	if IsExcludedNonFrontierModel(m) {
 		return false
 	}
-	if strings.HasPrefix(m, "gpt-6") || strings.HasPrefix(m, "gpt-7") {
+	if strings.HasPrefix(m, "gpt-5") || strings.HasPrefix(m, "gpt-6") || strings.HasPrefix(m, "gpt-7") {
 		return true
 	}
 	if extra := strings.TrimSpace(os.Getenv("CODEX_DOWNGRADE_FRONTIER_PREFIXES")); extra != "" {
@@ -566,6 +569,41 @@ func (s *StateStore) ArmWelcome() StateSnapshot {
 	return s.cloneLocked()
 }
 
+// InlineAlertsDisabled reports whether inline alerts are currently muted.
+func (s *StateStore) InlineAlertsDisabled() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snapshot.InlineAlertsDisabled
+}
+
+func formatElapsedZH(sinceISO string, now time.Time) string {
+	t, err := time.Parse(time.RFC3339, strings.TrimSpace(sinceISO))
+	if err != nil {
+		return "不足 1 分钟"
+	}
+	d := now.Sub(t)
+	if d < time.Minute {
+		return "不足 1 分钟"
+	}
+	if d < time.Hour {
+		return fmt.Sprintf("%d 分钟", int(d/time.Minute))
+	}
+	if d < 24*time.Hour {
+		h := int(d / time.Hour)
+		m := int((d % time.Hour) / time.Minute)
+		if m > 0 {
+			return fmt.Sprintf("%d 小时 %d 分钟", h, m)
+		}
+		return fmt.Sprintf("%d 小时", h)
+	}
+	days := int(d / (24 * time.Hour))
+	hours := int((d % (24 * time.Hour)) / time.Hour)
+	if hours > 0 {
+		return fmt.Sprintf("%d 天 %d 小时", days, hours)
+	}
+	return fmt.Sprintf("%d 天", days)
+}
+
 // SetInlineAlertsEnabled toggles whether inline alerts are appended to Codex replies.
 func (s *StateStore) SetInlineAlertsEnabled(enabled bool) StateSnapshot {
 	s.mu.Lock()
@@ -677,7 +715,7 @@ func (s *StateStore) peekAlertLocked(rec TurnRecord) (AlertKind, string) {
 	same := sameWindow(prev, rec, s.now())
 	switch rec.Verdict {
 	case VerdictNormal:
-		if same && acct.LastAlertKind == AlertMissing {
+		if same && (acct.LastAlertKind == AlertMissing || acct.PendingRecoveryNotice) {
 			return AlertRecovered, "\n\n> 🟢 **【信号恢复】** 本次重新观察到安全缓冲开启。"
 		}
 		if s.snapshot.WelcomePending {
@@ -688,8 +726,15 @@ func (s *StateStore) peekAlertLocked(rec TurnRecord) (AlertKind, string) {
 			return AlertModelMismatch, "\n\n> ⚠️ **【模型名称不一致】** 上游报告的模型与请求不同，请在检测看板核对路由和模型别名。"
 		}
 	case VerdictSuspect:
-		if same && acct.ConsecutiveMisses >= 1 && acct.LastAlertKind != AlertMissing {
-			return AlertMissing, "\n\n> ⚠️ **【信号提醒】** 连续多轮未收到安全缓冲字段，可能与路由或转发有关，尚不能确认模型切换。"
+		if same && acct.ConsecutiveMisses >= 1 {
+			if acct.LastAlertKind != AlertMissing {
+				return AlertMissing, "\n\n> ⚠️ **【信号提醒】** 连续多轮未收到安全缓冲字段，可能与路由或转发有关，尚不能确认模型切换。"
+			}
+			since := acct.SignalMissingSince
+			if since == "" && prev != nil {
+				since = prev.Timestamp
+			}
+			return AlertStillMissing, fmt.Sprintf("\n\n> 🔴 *仍处于降智状态（已持续 %s）*", formatElapsedZH(since, s.now()))
 		}
 	case VerdictUnverifiedRelay:
 		if same && prev.Verdict == VerdictUnverifiedRelay && !s.snapshot.UnverifiedNoticedUpstreams[normalizeHost(rec.Upstream)] {
@@ -741,6 +786,10 @@ func (s *StateStore) recordLocked(rec TurnRecord) {
 			rec.Verdict = VerdictSignalMissing
 			rec.Note = "连续多轮缺少安全缓冲字段"
 		}
+		// Preserve pending recovery notice if the first recovered reply could not
+		// carry an inline banner (e.g., JSON or fenced code block) so the very next
+		// normal prose reply still notifies the user of recovery.
+		hadActiveMissingAlert := same && (acct.LastAlertKind == AlertMissing || acct.PendingRecoveryNotice)
 		// Retain an alert only while its exact condition is uninterrupted.
 		continuing := (rec.Verdict == VerdictSignalMissing && acct.LastAlertKind == AlertMissing) ||
 			(rec.Verdict == VerdictModelMismatch && acct.LastAlertKind == AlertModelMismatch)
@@ -749,10 +798,14 @@ func (s *StateStore) recordLocked(rec TurnRecord) {
 		}
 		if !same || rec.Verdict != VerdictNormal {
 			acct.RecoveredAt, acct.LastSignalMissingSince = "", ""
+			acct.PendingRecoveryNotice = false
 		}
 		if rec.Verdict == VerdictNormal {
 			if same && acct.SignalMissingSince != "" {
 				acct.LastSignalMissingSince, acct.RecoveredAt = acct.SignalMissingSince, rec.Timestamp
+			}
+			if hadActiveMissingAlert && rec.AlertKind != AlertRecovered {
+				acct.PendingRecoveryNotice = true
 			}
 			s.learnFrontierModelLocked(firstNonEmpty(rec.RequestedModel, rec.ResponseModel))
 		}
@@ -767,13 +820,19 @@ func (s *StateStore) recordLocked(rec TurnRecord) {
 	switch rec.AlertKind {
 	case AlertSimulated:
 		s.snapshot.PendingSimulation = ""
-	case AlertWelcome, AlertRecovered:
+	case AlertWelcome:
 		s.snapshot.WelcomePending = false
+	case AlertRecovered:
+		s.snapshot.WelcomePending = false
+		acct.PendingRecoveryNotice = false
 	case AlertUnverifiedRelay:
 		s.snapshot.UnverifiedNoticedUpstreams[normalizeHost(rec.Upstream)] = true
 	case AlertMissing, AlertModelMismatch:
 		acct.LastAlertedAt = rec.Timestamp
 		acct.LastAlertKind = rec.AlertKind
+	case AlertStillMissing:
+		acct.LastAlertedAt = rec.Timestamp
+		acct.LastAlertKind = AlertMissing
 	}
 	acct.UpstreamHost = normalizeHost(rec.Upstream)
 	acct.RecentTurns = append(acct.RecentTurns, rec)
@@ -799,6 +858,7 @@ func (s *StateStore) StartRetest() StateSnapshot {
 	}
 	acct.LastAlertedAt = ""
 	acct.LastAlertKind = AlertNone
+	acct.PendingRecoveryNotice = false
 	acct.SignalMissingSince, acct.LastSignalMissingSince, acct.RecoveredAt = "", "", ""
 	acct.EffortIssue = ""
 	acct.Retesting = true

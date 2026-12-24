@@ -93,6 +93,7 @@ func TestWebSocketSignalOrderAndMissingFrame(t *testing.T) {
 			_ = c.SetReadDeadline(time.Now().Add(8 * time.Second))
 			last := ""
 			notices := 0
+			stillNotices := 0
 			for i := 0; i < cse.count; i++ {
 				advance(40 * time.Second)
 				if err := c.WriteMessage(websocket.TextMessage, []byte(create)); err != nil {
@@ -105,13 +106,20 @@ func TestWebSocketSignalOrderAndMissingFrame(t *testing.T) {
 					}
 					if gjson.GetBytes(buf, "type").String() == "response.completed" {
 						last = gjson.GetBytes(buf, "response.output.0.content.0.text").String()
-						if strings.Contains(last, "降智") || strings.Contains(last, "切到小模型") {
+						if strings.Contains(last, "切到小模型") {
 							t.Fatal(last)
 						}
 						if last != "ok" {
-							notices++
-							if i != 1 {
-								t.Fatalf("unexpected notice on turn %d: %s", i+1, last)
+							if strings.Contains(last, "仍处于降智状态（已持续 ") {
+								stillNotices++
+								if cse.verdict != VerdictSignalMissing || i < 2 {
+									t.Fatalf("unexpected ongoing footer on turn %d: %s", i+1, last)
+								}
+							} else {
+								notices++
+								if i != 1 {
+									t.Fatalf("unexpected notice on turn %d: %s", i+1, last)
+								}
 							}
 						}
 						break
@@ -123,15 +131,20 @@ func TestWebSocketSignalOrderAndMissingFrame(t *testing.T) {
 				t.Fatalf("only recorded %d/%d", len(snap.RecentTurns), cse.count)
 			}
 			lastRec := snap.RecentTurns[cse.count-1]
-			if snap.OverallVerdict != cse.verdict || last != "ok" || lastRec.Signal != cse.want || lastRec.MetadataFrames != len(cse.metadata) {
+			wantLastOK := cse.verdict != VerdictSignalMissing
+			if snap.OverallVerdict != cse.verdict || (wantLastOK && last != "ok") || (!wantLastOK && !strings.Contains(last, "仍处于降智状态（已持续 ")) || lastRec.Signal != cse.want || lastRec.MetadataFrames != len(cse.metadata) {
 				t.Fatalf("verdict=%s, last=%q, rec=%+v", snap.OverallVerdict, last, lastRec)
 			}
-			if cse.verdict == VerdictSignalMissing || cse.verdict == VerdictUnverifiedRelay {
-				if notices != 1 {
-					t.Fatalf("got %d notices", notices)
+			if cse.verdict == VerdictSignalMissing {
+				if notices != 1 || stillNotices != cse.count-2 {
+					t.Fatalf("expected 1 initial notice + %d ongoing footers, got notices=%d still=%d", cse.count-2, notices, stillNotices)
 				}
-			} else if notices != 0 {
-				t.Fatalf("unexpected notice(s): %d", notices)
+			} else if cse.verdict == VerdictUnverifiedRelay {
+				if notices != 1 || stillNotices != 0 {
+					t.Fatalf("got %d notices, %d still", notices, stillNotices)
+				}
+			} else if notices != 0 || stillNotices != 0 {
+				t.Fatalf("unexpected notice(s): %d / %d", notices, stillNotices)
 			}
 			if cse.want == SignalOn && snap.FrontierNormalTurns != cse.count {
 				t.Fatalf("only %d recognized", snap.FrontierNormalTurns)
@@ -506,5 +519,225 @@ func TestDirectTextPlainStreamAndPlainJSON(t *testing.T) {
 	}
 	if got := s.Snapshot(); got.TotalObservedTurns != 4 || got.ConsecutiveMisses != 2 || got.RecentTurns[3].Transport != "http_json" {
 		t.Fatal(got)
+	}
+}
+
+func TestWebSocketRelayHandshakeTurnStateDetectsMissingSignal(t *testing.T) {
+	// Real Codex WS v2 backends (and relays like sub2api) return x-codex-turn-state
+	// in the HTTP 101 WebSocket handshake response header, not necessarily inside
+	// every codex.response.metadata frame.
+	var sendSafety bool
+	var mu sync.Mutex
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrade := websocket.Upgrader{}
+		respHdr := http.Header{}
+		respHdr.Set("X-Codex-Turn-State", "opaque-ws-turn-state")
+		c, err := upgrade.Upgrade(w, r, respHdr)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for {
+			if _, _, err := c.ReadMessage(); err != nil {
+				return
+			}
+			mu.Lock()
+			on := sendSafety
+			mu.Unlock()
+			meta := `{"type":"codex.response.metadata","headers":{"x-models-etag":"W/1"}}`
+			if on {
+				meta = `{"type":"codex.response.metadata","headers":{"x-models-etag":"W/1","x-codex-safety-buffering-enabled":"true"}}`
+			}
+			_ = c.WriteMessage(websocket.TextMessage, []byte(meta))
+			for _, line := range strings.Split(buildSampleSSETurn("hello", false), "\n") {
+				if strings.HasPrefix(line, "data: ") {
+					_ = c.WriteMessage(websocket.TextMessage, []byte(strings.TrimPrefix(line, "data: ")))
+				}
+			}
+		}
+	}))
+	defer up.Close()
+
+	s, _ := NewStateStore("", "", up.URL)
+	advance := useTestClock(s, time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC))
+	p, _ := NewProxy(up.URL, s)
+	local := httptest.NewServer(p)
+	defer local.Close()
+
+	c, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(local.URL, "http")+"/responses", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(8 * time.Second))
+
+	runTurn := func(safety bool) string {
+		mu.Lock()
+		sendSafety = safety
+		mu.Unlock()
+		advance(2 * time.Minute)
+		if err := c.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"gpt-6.3-astra","input":[]}`)); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			_, buf, err := c.ReadMessage()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gjson.GetBytes(buf, "type").String() == "response.completed" {
+				return gjson.GetBytes(buf, "response.output.0.content.0.text").String()
+			}
+		}
+	}
+
+	// Turn 1: suspect (no notice yet)
+	if out := runTurn(false); out != "hello" {
+		t.Fatalf("turn 1 unexpected notice: %q", out)
+	}
+	// Turn 2: signal_missing -> initial warning
+	if out := runTurn(false); !strings.Contains(out, "【信号提醒】") {
+		t.Fatalf("turn 2 expected missing-signal alert, got %q (snap=%+v)", out, s.Snapshot())
+	}
+	// Turn 3: still missing -> compact 1-line red footer
+	if out := runTurn(false); !strings.Contains(out, "仍处于降智状态（已持续 4 分钟）") {
+		t.Fatalf("turn 3 expected ongoing red footer, got %q", out)
+	}
+	// Turn 4: recovered -> green recovery alert
+	if out := runTurn(true); !strings.Contains(out, "【信号恢复】") {
+		t.Fatalf("turn 4 expected recovery alert, got %q", out)
+	}
+}
+
+func TestCommentaryPlusFinalAnswerAndWebSearchObserved(t *testing.T) {
+	// A single Codex response often contains a commentary bubble or built-in
+	// web_search_call followed by a final_answer message. We must observe the
+	// turn and inject any alert ONLY onto the final_answer, never commentary.
+	mixedSSE := strings.Join([]string{
+		`event: response.output_item.added`,
+		`data: {"type":"response.output_item.added","output_index":0,"item":{"id":"ws_1","type":"web_search_call","status":"completed"}}`,
+		``,
+		`event: response.output_item.added`,
+		`data: {"type":"response.output_item.added","output_index":1,"item":{"id":"msg_c","type":"message","role":"assistant","phase":"commentary","content":[]}}`,
+		``,
+		`event: response.output_text.done`,
+		`data: {"type":"response.output_text.done","item_id":"msg_c","output_index":1,"content_index":0,"text":"checking...","sequence_number":2}`,
+		``,
+		`event: response.output_item.added`,
+		`data: {"type":"response.output_item.added","output_index":2,"item":{"id":"msg_f","type":"message","role":"assistant","phase":"final_answer","content":[]}}`,
+		``,
+		`event: response.output_text.done`,
+		`data: {"type":"response.output_text.done","item_id":"msg_f","output_index":2,"content_index":0,"text":"Final answer","sequence_number":4}`,
+		``,
+		`event: response.output_item.done`,
+		`data: {"type":"response.output_item.done","output_index":2,"item":{"id":"msg_f","type":"message","role":"assistant","phase":"final_answer","content":[{"type":"output_text","text":"Final answer"}]},"sequence_number":5}`,
+		``,
+		`event: response.completed`,
+		`data: {"type":"response.completed","sequence_number":6,"response":{"status":"completed","model":"gpt-6.3-astra","output":[{"id":"ws_1","type":"web_search_call"},{"id":"msg_c","type":"message","phase":"commentary","content":[{"type":"output_text","text":"checking..."}]},{"id":"msg_f","type":"message","phase":"final_answer","content":[{"type":"output_text","text":"Final answer"}]}],"usage":{"output_tokens":20}}}`,
+		``,
+		``,
+	}, "\n")
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("X-Codex-Turn-State", "ok")
+		_, _ = io.WriteString(w, mixedSSE)
+	}))
+	defer up.Close()
+
+	s, _ := NewStateStore("", "", "")
+	p, _ := NewProxy(up.URL, s)
+	s.Record(TurnRecord{Upstream: p.upstream.Host, RequestedModel: "gpt-6.3-astra", Transport: "http_sse", MetadataObserved: true, TurnStateObserved: true})
+
+	w := httptest.NewRecorder()
+	p.ServeHTTP(w, httptest.NewRequest("POST", "http://localhost/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true}`)))
+	got := s.Snapshot()
+	if got.TotalObservedTurns != 2 || got.OverallVerdict != VerdictSignalMissing {
+		t.Fatalf("expected mixed commentary+final_answer turn to be observed, got %+v", got)
+	}
+	body := w.Body.String()
+	if strings.Contains(body, `"checking...\n\n`) {
+		t.Fatalf("commentary bubble must NOT receive inline alert: %s", body)
+	}
+	var completedData string
+	for _, line := range strings.Split(body, "\n") {
+		if strings.HasPrefix(line, "data: ") && strings.Contains(line, `"response.completed"`) {
+			completedData = strings.TrimPrefix(line, "data: ")
+		}
+	}
+	if gotC := gjson.Get(completedData, "response.output.1.content.0.text").String(); gotC != "checking..." {
+		t.Fatalf("commentary output altered: %q", gotC)
+	}
+	if gotF := gjson.Get(completedData, "response.output.2.content.0.text").String(); !strings.Contains(gotF, "Final answer\n\n> ⚠️ **【信号提醒】**") {
+		t.Fatalf("final_answer must receive inline alert, got: %q", gotF)
+	}
+}
+
+func TestRecoveryAlertNotSwallowedByCodeBlockTurn(t *testing.T) {
+	s, _ := NewStateStore("", "", "")
+	advance := useTestClock(s, time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC))
+
+	miss := TurnRecord{Upstream: "chatgpt.com", RequestedModel: "gpt-6.3-astra", Transport: "websocket", MetadataObserved: true}
+	s.finishReply(miss, true)
+	advance(time.Minute)
+	if inj := s.finishReply(miss, true); inj == nil || inj.kind != AlertMissing {
+		t.Fatalf("expected AlertMissing on 2nd miss, got %+v", inj)
+	}
+
+	// First recovered turn is a fenced code block (canNotify=false) -> must NOT swallow recovery notice.
+	ok := TurnRecord{Upstream: "chatgpt.com", RequestedModel: "gpt-6.3-astra", Transport: "websocket", MetadataObserved: true, SafetyBufferingEnabled: true, Signal: SignalOn}
+	advance(time.Minute)
+	if inj := s.finishReply(ok, false); inj != nil {
+		t.Fatalf("expected nil injector when canNotify=false")
+	}
+
+	// Next prose turn (canNotify=true) MUST deliver AlertRecovered!
+	advance(time.Minute)
+	inj := s.finishReply(ok, true)
+	if inj == nil || inj.kind != AlertRecovered {
+		t.Fatalf("expected deferred AlertRecovered on next prose turn, got %+v", inj)
+	}
+	// Subsequent normal turn must NOT repeat AlertRecovered.
+	advance(time.Minute)
+	if inj2 := s.finishReply(ok, true); inj2 != nil {
+		t.Fatalf("unexpected duplicate recovery alert: %+v", inj2)
+	}
+}
+
+func TestCompressedSSELateMetadataTriggersInlineAlert(t *testing.T) {
+	ok := buildSampleSSETurn("Hello", false)
+	lateMismatch := ok[:strings.LastIndex(ok, `"model"`)] + `"headers":{"OpenAI-Model":"gpt-5.6-luna"},` + ok[strings.LastIndex(ok, `"model"`):]
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("X-Codex-Turn-State", "ok")
+		gz := gzip.NewWriter(w)
+		_, _ = io.WriteString(gz, lateMismatch)
+		_ = gz.Close()
+	}))
+	defer up.Close()
+
+	s, _ := NewStateStore("", "", "")
+	p, _ := NewProxy(up.URL, s)
+	w := httptest.NewRecorder()
+	p.ServeHTTP(w, httptest.NewRequest("POST", "http://localhost/responses", strings.NewReader(`{"model":"gpt-6.3-astra","stream":true}`)))
+	if got := s.Snapshot(); got.OverallVerdict != VerdictModelMismatch {
+		t.Fatalf("expected model_mismatch, got %+v", got)
+	}
+	if !strings.Contains(w.Body.String(), "【模型名称不一致】") {
+		t.Fatalf("expected inline alert on compressed SSE stream, got: %s", w.Body.String())
+	}
+}
+
+func TestGPT5FrontierModelsRecognizedWithoutPriorNormalTurn(t *testing.T) {
+	for _, m := range []string{"gpt-5.4", "gpt-5.3-codex", "gpt-5.2-codex", "gpt-6.3-astra"} {
+		if !IsFrontierSafetyBufferedModel(m) {
+			t.Errorf("expected %s to be recognized as frontier model by default", m)
+		}
+	}
+	for _, m := range []string{"gpt-5-mini", "gpt-5-nano", "gpt-5.6-luna", "gpt-5.3-codex-spark", "codex-auto-review"} {
+		if IsFrontierSafetyBufferedModel(m) {
+			t.Errorf("expected %s to stay excluded as non-frontier model", m)
+		}
 	}
 }
