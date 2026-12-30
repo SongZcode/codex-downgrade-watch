@@ -28,6 +28,7 @@ const (
 
 // Proxy is a transparent, zero-extra-token passive HTTP SSE & WebSocket observer.
 type Proxy struct {
+	routeID    string
 	upstream   *url.URL
 	store      *StateStore
 	httpClient *http.Client
@@ -333,7 +334,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	isSSE := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
 	acceptsSSE := strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
 	shouldSniff := observeTurn && !info.warmup && resp.StatusCode >= 200 && resp.StatusCode < 300
-	record := TurnRecord{AccountKey: accountKey, Transport: "http_json", Upstream: p.upstream.Host,
+	record := TurnRecord{routeID: p.routeID, AccountKey: accountKey, Transport: "http_json", Upstream: p.upstream.Host,
 		Path: targetURL.Path, RequestedModel: info.model, ReasoningEffort: info.effort, TurnKey: info.turnKey, HTTPStatus: resp.StatusCode,
 		PlanType: resp.Header.Get(HeaderPlanType), Quota5hPercent: resp.Header.Get(HeaderPrimaryUsedPercent), Quota7dPercent: resp.Header.Get(HeaderSecondaryUsedPercent)}
 	record.absorbHTTP(resp.Header)
@@ -595,6 +596,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					turn.active = !info.warmup && isResponsesTurnPath(targetURL.Path)
 					turn.structured = info.structured
 					turn.record = TurnRecord{
+						routeID:           p.routeID,
 						AccountKey:        accountKey,
 						Transport:         "websocket",
 						Upstream:          p.upstream.Host,

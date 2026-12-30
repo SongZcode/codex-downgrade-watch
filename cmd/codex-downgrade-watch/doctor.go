@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"codex-downgrade-watch/internal/observer"
@@ -49,31 +48,28 @@ func runDoctor(args []string) error {
 		fmt.Printf("[FAIL] 读取 %s 失败: %v\n", cfgPath, err)
 		issues++
 	} else {
-		rawToml := string(rawBytes)
-		expectedLocal := localProxyURLForUpstream(cfg.ListenAddr, cfg.UpstreamURL)
-		activeProvider := detectTopLevelString(rawToml, "model_provider")
-		isCustom := activeProvider != "" && !strings.EqualFold(activeProvider, "openai")
-		var actualURL string
-		if isCustom {
-			actualURL = detectProviderBaseURL(rawToml, activeProvider)
-		} else {
-			actualURL = detectTopLevelString(rawToml, "openai_base_url")
-		}
-		if strings.EqualFold(strings.TrimRight(actualURL, "/"), strings.TrimRight(expectedLocal, "/")) {
-			fmt.Printf("[OK]   Codex 路由: %s -> %s\n", actualURL, cfg.UpstreamURL)
-		} else if actualURL == "" {
-			fmt.Printf("[FAIL] Codex 路由: config.toml 未指向本地监听代理（预期 %s）\n", expectedLocal)
-			fmt.Printf("       建议: 运行 `codex-downgrade-watch install --daemon`\n")
+		rawToml := normalizeConfigText(string(rawBytes))
+		doc, decodeErr := parseUserConfig(rawToml)
+		route := watchRoute{Provider: selectedProvider(doc)}
+		active := route.current(rawToml)
+		enabled, _ := table(table(doc, "plugins"), pluginFullID)["enabled"].(bool)
+		switch {
+		case decodeErr != nil:
+			fmt.Println("[FAIL] 无法读取 Codex 配置。")
 			issues++
-		} else {
-			fmt.Printf("[WARN] Codex 当前路由与本机代理地址 %s 不一致\n", expectedLocal)
-			fmt.Printf("       建议: 如刚更换过中转站，请运行 `codex-downgrade-watch install --daemon` 重新接管\n")
+		case !enabled:
+			fmt.Println("[FAIL] 当前未启用检测插件。请在 Codex 中开启后重试。")
 			issues++
-		}
-		if strings.Contains(rawToml, `[plugins."`+pluginFullID+`"]`) {
-			fmt.Printf("[OK]   原生插件:   已注册 (%s)\n", pluginFullID)
-		} else {
-			fmt.Printf("[WARN] 原生插件:   未在 config.toml 找到插件块，建议重新运行 install\n")
+		case cfg.RouteMode == manualRouteMode:
+			fmt.Println("[INFO] 手动连接模式，未改动 Codex 的服务地址。")
+		case cfg.ProviderName != "" && cfg.ProviderName != route.Provider:
+			fmt.Println("[FAIL] 登录方式刚刚变更，正在等待重新接入。")
+			issues++
+		case active != cfg.localRoute():
+			fmt.Println("[FAIL] 当前连接没有接入检测。请运行 codex-downgrade-watch install --daemon。")
+			issues++
+		default:
+			fmt.Println("[OK]   当前连接已接入本机检测。")
 		}
 	}
 
@@ -112,7 +108,7 @@ func runDoctor(args []string) error {
 		if snap.EffortIssue != "" {
 			fmt.Println("[WARN] " + snap.EffortIssue)
 		}
-		if snap.OverallSummary != "" {
+		if issues == 0 && snap.OverallSummary != "" {
 			fmt.Println("[INFO] " + snap.OverallSummary)
 		}
 	}

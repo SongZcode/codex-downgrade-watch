@@ -57,7 +57,9 @@ jobs:
 
             已安装用户也可以运行 `codex-downgrade-watch update`。macOS 和 Linux 请下载对应架构的文件，安装步骤见 [使用说明](https://github.com/SongZcode/codex-downgrade-watch/blob/main/README.md)。
 
-            - 修复部分中转已检测到异常、对话里却没有提醒的问题。
+            - 支持 ChatGPT 官方登录和兼容 Responses 的中转站。默认安装会跟随提供商变化，分开记录不同线路的检测状态。
+            - 从旧版命令行升级后，再运行 `codex-downgrade-watch install --upstream auto --daemon` 启用自动跟随。
+            - 中转站过滤关键元数据时，面板会说明信息不足。
             - 小窗只显示结果和检测时间，不会自动弹出。
             - 检测复用已有对话，不额外发题。提示是线索，无法证明实际模型身份。
           files: dist/*

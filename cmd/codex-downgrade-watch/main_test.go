@@ -72,7 +72,7 @@ wire_api = "responses"
 		t.Fatalf("unexpected cfg1: %+v", cfg1)
 	}
 	raw1, _ := os.ReadFile(cfgPath)
-	if got := detectProviderBaseURL(string(raw1), "my-relay"); got != "http://"+cfg1.ListenAddr+"/api/v1" {
+	if got := detectProviderBaseURL(string(raw1), "my-relay"); got != cfg1.localRoute() || !strings.HasSuffix(got, "/api/v1") || !strings.HasPrefix(got, "http://"+cfg1.ListenAddr+watchPrefix) {
 		t.Fatalf("expected /api/v1 path preserved in local URL, got %q", got)
 	}
 	if !strings.Contains(string(raw1), "[marketplaces.codex-downgrade-watch]") ||
@@ -93,7 +93,7 @@ wire_api = "responses"
 		t.Fatalf("re-install port change corrupted upstream/original URL (loop bug!): %+v", cfg2)
 	}
 	raw2, _ := os.ReadFile(cfgPath)
-	if got := detectProviderBaseURL(string(raw2), "my-relay"); got != "http://"+port+"/api/v1" {
+	if got := detectProviderBaseURL(string(raw2), "my-relay"); got != cfg2.localRoute() || !strings.HasSuffix(got, "/api/v1") || !strings.HasPrefix(got, "http://"+port+watchPrefix) {
 		t.Fatalf("expected updated local port, got %q", got)
 	}
 
@@ -169,7 +169,7 @@ func TestInstallPreservesAndRestoresTopLevelOpenAIBaseURL(t *testing.T) {
 		t.Fatalf("failed to preserve custom top-level openai_base_url: %+v", cfg)
 	}
 	raw, _ := os.ReadFile(cfgPath)
-	if got := detectTopLevelString(string(raw), "openai_base_url"); got != "http://"+cfg.ListenAddr+"/openai" {
+	if got := detectTopLevelString(string(raw), "openai_base_url"); got != cfg.localRoute() || !strings.HasSuffix(got, "/openai") || !strings.HasPrefix(got, "http://"+cfg.ListenAddr+watchPrefix) {
 		t.Fatalf("unexpected local openai_base_url: %q", got)
 	}
 
@@ -253,7 +253,8 @@ base_url = "https://relay.example.com/v1"
 	}
 	write(strings.Replace(read(), `model_provider = "relay"`, `model_provider = "openai"`, 1))
 	install()
-	if detectProviderBaseURL(read(), "relay") != "https://relay.example.com/v1" || loadWatchConfig(home).UpstreamURL != officialUpstream {
+	cfg := loadWatchConfig(home)
+	if detectProviderBaseURL(unwrapRoutes(read(), cfg), "relay") != "https://relay.example.com/v1" || cfg.UpstreamURL != officialUpstream || detectTopLevelString(read(), "openai_base_url") != cfg.localRoute() || detectProviderBaseURL(read(), "relay") == cfg.localRoute() {
 		t.Fatal("mixed login routes after switching to OAuth")
 	}
 	write(setTopLevelString(read(), "openai_base_url", "https://user.example.com/v1"))

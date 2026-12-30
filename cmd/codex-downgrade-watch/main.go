@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -29,15 +30,17 @@ const (
 )
 
 type watchConfig struct {
-	ListenAddr            string `json:"listen_addr"`
-	UpstreamURL           string `json:"upstream_url"`
-	StatePath             string `json:"state_path"`
-	ProviderName          string `json:"provider_name,omitempty"`
-	OriginalBaseURL       string `json:"original_base_url,omitempty"`
-	OriginalOpenAIBaseURL string `json:"original_openai_base_url,omitempty"`
-	ModifiedOfficial      bool   `json:"modified_official,omitempty"`
-	AllowRemote           bool   `json:"allow_remote,omitempty"`
-	AutostartEnabled      bool   `json:"autostart_enabled,omitempty"`
+	RouteMode             string       `json:"route_mode,omitempty"`
+	Routes                []watchRoute `json:"routes,omitempty"`
+	ListenAddr            string       `json:"listen_addr"`
+	UpstreamURL           string       `json:"upstream_url"`
+	StatePath             string       `json:"state_path"`
+	ProviderName          string       `json:"provider_name,omitempty"`
+	OriginalBaseURL       string       `json:"original_base_url,omitempty"`
+	OriginalOpenAIBaseURL string       `json:"original_openai_base_url,omitempty"`
+	ModifiedOfficial      bool         `json:"modified_official,omitempty"`
+	AllowRemote           bool         `json:"allow_remote,omitempty"`
+	AutostartEnabled      bool         `json:"autostart_enabled,omitempty"`
 }
 
 func defaultCodexHome() string {
@@ -83,6 +86,7 @@ func loadWatchConfig(codexHome string) watchConfig {
 			if loaded.StatePath != "" {
 				cfg.StatePath = loaded.StatePath
 			}
+			cfg.RouteMode, cfg.Routes = loaded.RouteMode, loaded.Routes
 			cfg.ProviderName = loaded.ProviderName
 			cfg.OriginalBaseURL = loaded.OriginalBaseURL
 			cfg.OriginalOpenAIBaseURL = loaded.OriginalOpenAIBaseURL
@@ -103,7 +107,7 @@ func saveWatchConfig(codexHome string, cfg watchConfig) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "config.json"), raw, 0o600)
+	return putConfig(filepath.Join(dir, "config.json"), raw, nil)
 }
 
 func main() {
@@ -300,10 +304,15 @@ func runProxy(args []string) error {
 	}
 	defer store.Close()
 	store.SetAppVersion(appVersion)
-	proxy, err := observer.NewProxy(upURL, store)
+	cfg.UpstreamURL, cfg.ListenAddr = upURL, listenAddr
+	if explicit["upstream"] || explicit["listen"] || explicit["state"] {
+		cfg.RouteMode = fixedRouteMode
+	}
+	proxy, release, err := managedHandler(*codexHome, cfg, store)
 	if err != nil {
 		return err
 	}
+	defer release()
 	fmt.Fprintf(os.Stderr, "[codex-downgrade-watch] v%s listening on http://%s -> %s (0 extra tokens)\n", appVersion, ln.Addr().String(), upURL)
 	fmt.Fprintf(os.Stderr, "[codex-downgrade-watch] status page: http://%s%sstatus\n", ln.Addr().String(), observer.ControlPrefix)
 	srv := localServer(proxy)
@@ -386,15 +395,21 @@ func runMCP(args []string) error {
 			}
 			return false
 		}
-		st, err := observer.NewStateStore(cfg.StatePath, cfg.ListenAddr, cfg.UpstreamURL)
+		current := loadWatchConfig(*codexHome)
+		if current.ListenAddr != cfg.ListenAddr || current.StatePath != cfg.StatePath {
+			_ = ln.Close()
+			return false
+		}
+		st, err := observer.NewStateStore(current.StatePath, current.ListenAddr, current.UpstreamURL)
 		if err != nil {
 			_ = ln.Close()
 			fmt.Fprintf(os.Stderr, "[codex-downgrade-watch] state store init failed: %v\n", err)
 			return false
 		}
 		st.SetAppVersion(appVersion)
-		px, pErr := observer.NewProxy(cfg.UpstreamURL, st)
+		px, release, pErr := managedHandler(*codexHome, current, st)
 		if pErr != nil {
+			_ = st.Close()
 			_ = ln.Close()
 			fmt.Fprintf(os.Stderr, "[codex-downgrade-watch] proxy init failed: %v\n", pErr)
 			return false
@@ -407,6 +422,7 @@ func runMCP(args []string) error {
 
 		go func() {
 			defer st.Close()
+			defer release()
 			if sErr := srv.Serve(ln); sErr != nil && sErr != http.ErrServerClosed {
 				fmt.Fprintf(os.Stderr, "[codex-downgrade-watch] embedded proxy exited: %v\n", sErr)
 			}
@@ -533,7 +549,7 @@ func runStatus(args []string) error {
 			fmt.Println("检测已暂停。运行 codex-downgrade-watch daemon start 即可恢复。")
 			return nil
 		}
-		outcome := snap.Accounts[snap.ActiveAccountKey].Outcome()
+		outcome := snap.Outcome()
 		fmt.Println(outcome.Title)
 		if outcome.CheckedAt != "" {
 			fmt.Println("上次检测 " + formatLocalTime(outcome.CheckedAt))
@@ -781,6 +797,12 @@ func isUnderTempDir(dir string) bool {
 // Restore only a route still owned by this installation. A user may have
 // edited base_url manually, changed providers or switched login type since.
 func restoreManagedRoute(raw string, cfg watchConfig) string {
+	if cfg.RouteMode == autoRouteMode {
+		return unwrapRoutes(raw, cfg)
+	}
+	if cfg.RouteMode == manualRouteMode {
+		return raw
+	}
 	local := localProxyURLForUpstream(cfg.ListenAddr, cfg.UpstreamURL)
 	if cfg.ModifiedOfficial && detectTopLevelString(raw, "openai_base_url") == local {
 		if cfg.OriginalOpenAIBaseURL == "" {
@@ -859,7 +881,10 @@ func runInstall(args []string) error {
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	rawToml := string(rawTomlBytes)
+	rawToml := normalizeConfigText(string(rawTomlBytes))
+	if _, err = parseUserConfig(rawToml); err != nil {
+		return err
+	}
 	if len(rawTomlBytes) > 0 {
 		bakPath := cfgPath + ".bak-downgrade-watch-" + time.Now().Format("20060102-150405.000000000")
 		if err := os.WriteFile(bakPath, rawTomlBytes, 0o600); err != nil {
@@ -868,79 +893,63 @@ func runInstall(args []string) error {
 		rotateConfigBackups(home, 3)
 	}
 
-	activeProvider := detectTopLevelString(rawToml, "model_provider")
-	provider := activeProvider
-	if provider == "" || strings.EqualFold(provider, "openai") {
-		provider = "openai"
+	newWatchCfg := watchConfig{
+		ListenAddr: listenAddr, StatePath: filepath.Join(wDir, "state.json"),
+		AllowRemote: *allowRemote, AutostartEnabled: existingCfg.AutostartEnabled || *autostart,
 	}
-	if existing && existingCfg.ProviderName != provider && !*noRoute {
+	if existing {
 		rawToml = restoreManagedRoute(rawToml, existingCfg)
-		existingCfg.OriginalBaseURL, existingCfg.OriginalOpenAIBaseURL = "", ""
 	}
-	local := localProxyURLForUpstream(existingCfg.ListenAddr, existingCfg.UpstreamURL)
-	curTopOpenAIBase := detectTopLevelString(rawToml, "openai_base_url")
-	targetUpstream := resolveUpstreamPreset(*upstream)
-	origBaseURL := existingCfg.OriginalBaseURL
-	origOpenAIBaseURL := existingCfg.OriginalOpenAIBaseURL
-	providerName := existingCfg.ProviderName
-	modifiedOfficial := existingCfg.ModifiedOfficial
-
-	isCustomProvider := activeProvider != "" && !strings.EqualFold(activeProvider, "openai")
-
-	if strings.EqualFold(*upstream, "auto") {
-		if isCustomProvider {
-			curBase := detectProviderBaseURL(rawToml, activeProvider)
-			if curBase != "" && !isLocalhostURL(curBase) {
-				targetUpstream = curBase
-				origBaseURL = curBase
-				providerName = activeProvider
-			} else if existing && existingCfg.ProviderName == activeProvider && curBase == local {
-				targetUpstream = existingCfg.UpstreamURL
-				providerName = activeProvider
-			} else {
-				return fmt.Errorf("provider %q has no non-local upstream base_url in config.toml; pass --upstream https://...", activeProvider)
-			}
-		} else {
-			providerName = "openai"
-			if curTopOpenAIBase != "" && !isLocalhostURL(curTopOpenAIBase) {
-				targetUpstream = curTopOpenAIBase
-				origOpenAIBaseURL = curTopOpenAIBase
-			} else if existing && existingCfg.ModifiedOfficial && curTopOpenAIBase == local {
-				targetUpstream = existingCfg.UpstreamURL
-			} else if curTopOpenAIBase != "" {
-				return fmt.Errorf("已配置其他本地上游，请通过 --upstream 指定真实地址")
-			} else {
-				origOpenAIBaseURL = ""
-				targetUpstream = officialUpstream
-			}
+	if !explicit["upstream"] && existingCfg.RouteMode == fixedRouteMode {
+		*upstream = existingCfg.UpstreamURL
+	}
+	if !explicit["upstream"] && !explicit["no-route"] && existingCfg.RouteMode == manualRouteMode {
+		*noRoute = true
+		*upstream = existingCfg.UpstreamURL
+	}
+	if !*noRoute && strings.EqualFold(*upstream, "auto") {
+		newWatchCfg, rawToml, err = planAutomatic(rawToml, newWatchCfg)
+		if err != nil {
+			return err
 		}
 	} else {
-		if isCustomProvider {
-			providerName = activeProvider
-			if curBase := detectProviderBaseURL(rawToml, activeProvider); !existing || curBase != local {
-				origBaseURL = curBase
-			}
-		} else {
-			providerName = "openai"
-			if !existing || curTopOpenAIBase != local {
-				origOpenAIBaseURL = curTopOpenAIBase
+		newWatchCfg.RouteMode = fixedRouteMode
+		doc, configErr := parseUserConfig(rawToml)
+		if configErr != nil {
+			return configErr
+		}
+		provider := selectedProvider(doc)
+		newWatchCfg.ProviderName = provider
+		r := watchRoute{Provider: provider}
+		before := r.current(rawToml)
+		newWatchCfg.UpstreamURL = resolveUpstreamPreset(*upstream)
+		if strings.EqualFold(*upstream, "auto") {
+			newWatchCfg.UpstreamURL = before
+			if provider == "openai" && before == "" {
+				newWatchCfg.UpstreamURL = officialUpstream
 			}
 		}
-	}
-
-	if _, err := observer.ParseUpstream(targetUpstream, listenAddr); err != nil {
-		return err
-	}
-	// Preserve even a previous local relay when the user explicitly selects
-	// another provider. Never copy embedded credentials into watch config.
-	for _, original := range []string{origBaseURL, origOpenAIBaseURL} {
-		if original != "" {
-			if _, err := observer.ParseUpstream(original, ""); err != nil {
+		if _, err = observer.ParseUpstream(newWatchCfg.UpstreamURL, listenAddr); err != nil {
+			return err
+		}
+		if before != "" {
+			if _, err = observer.ParseUpstream(before, ""); err != nil {
 				return err
 			}
 		}
+		if *noRoute {
+			newWatchCfg.RouteMode = manualRouteMode
+		} else {
+			rawToml = r.replace(rawToml, localProxyURLForUpstream(listenAddr, newWatchCfg.UpstreamURL))
+			if provider == "openai" {
+				newWatchCfg.ModifiedOfficial = true
+				newWatchCfg.OriginalOpenAIBaseURL = before
+			} else {
+				newWatchCfg.OriginalBaseURL = before
+			}
+		}
 	}
-	restart := running && (listenAddr != existingCfg.ListenAddr || !oldHealth.matches(watchConfig{UpstreamURL: targetUpstream}))
+	restart := running && (!oldHealth.matches(newWatchCfg) || !reflect.DeepEqual(existingCfg, newWatchCfg))
 	if restart {
 		if _, err := os.Stat(daemonPIDPath(home)); err != nil {
 			return fmt.Errorf("旧版代理由 Codex 托管，请先完全退出 Codex，再运行此安装程序")
@@ -975,16 +984,6 @@ func runInstall(args []string) error {
 	}
 
 	newToml := rawToml
-	if !*noRoute {
-		localURL := localProxyURLForUpstream(listenAddr, targetUpstream)
-		if isCustomProvider {
-			newToml = rewriteProviderBaseURL(newToml, providerName, localURL)
-			modifiedOfficial = false
-		} else {
-			newToml = setTopLevelString(newToml, "openai_base_url", localURL)
-			modifiedOfficial = true
-		}
-	}
 	if *legacyMCP {
 		newToml = upsertMCPBlock(newToml, dstBin, home)
 	} else {
@@ -993,17 +992,9 @@ func runInstall(args []string) error {
 	}
 	newToml = upsertPluginBlocks(newToml, marketplaceDir)
 
-	statePath := filepath.Join(wDir, "state.json")
-	newWatchCfg := watchConfig{
-		ListenAddr:            listenAddr,
-		UpstreamURL:           targetUpstream,
-		StatePath:             statePath,
-		ProviderName:          providerName,
-		OriginalBaseURL:       origBaseURL,
-		OriginalOpenAIBaseURL: origOpenAIBaseURL,
-		ModifiedOfficial:      modifiedOfficial,
-		AllowRemote:           *allowRemote,
-		AutostartEnabled:      existingCfg.AutostartEnabled || *autostart,
+	newToml = withUserFormat(string(rawTomlBytes), newToml)
+	if _, err = parseUserConfig(newToml); err != nil {
+		return err
 	}
 	if restart {
 		if err := stopDaemon(home); err != nil {
@@ -1025,8 +1016,7 @@ func runInstall(args []string) error {
 		rollback()
 		return err
 	}
-	if err := os.WriteFile(cfgPath, []byte(newToml), 0o600); err != nil {
-		_ = os.WriteFile(cfgPath, rawTomlBytes, 0600)
+	if err := putConfig(cfgPath, []byte(newToml), &rawTomlBytes); err != nil {
 		rollback()
 		return fmt.Errorf("write config.toml: %w", err)
 	}
@@ -1045,7 +1035,8 @@ func runInstall(args []string) error {
 	}
 	if *startBg {
 		if err := startDaemon(home); err != nil {
-			_ = os.WriteFile(cfgPath, rawTomlBytes, 0600)
+			written := []byte(newToml)
+			_ = putConfig(cfgPath, rawTomlBytes, &written)
 			rollback()
 			return fmt.Errorf("启动后台代理失败，已尝试还原路由: %w", err)
 		}
@@ -1064,11 +1055,8 @@ func runInstall(args []string) error {
 		fmt.Println("疑似降智时默认在对话里提醒一次，正常时不打扰。")
 	}
 
-	if !isCustomProvider && strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) != "" && strings.EqualFold(*upstream, "auto") && origOpenAIBaseURL == "" {
-		fmt.Println("当前按 ChatGPT 登录方式安装。如使用官方按量 API，请运行 codex-downgrade-watch uninstall，暂不支持该方式。")
-	}
-	if profs := detectProfileProviders(rawToml); len(profs) > 0 {
-		fmt.Printf("仅接入当前默认连接。使用其他配置（%s）时，请单独确认检测是否生效。\n", strings.Join(profs, ", "))
+	if newWatchCfg.RouteMode == autoRouteMode {
+		fmt.Println("支持 ChatGPT 官方登录和自定义 Responses 中转站。切换后可运行 codex-downgrade-watch doctor 检查接入。")
 	}
 	return nil
 }
@@ -1092,10 +1080,14 @@ func runUninstall(args []string) error {
 	if err != nil {
 		return err
 	}
-	txt := restoreManagedRoute(string(rawBytes), cfg)
+	txt := restoreManagedRoute(normalizeConfigText(string(rawBytes)), cfg)
 	txt = removeMCPBlock(txt)
 	txt = removePluginBlocks(txt)
-	if err := os.WriteFile(cfgPath, []byte(txt), 0o600); err != nil {
+	txt = withUserFormat(string(rawBytes), txt)
+	if _, err = parseUserConfig(txt); err != nil {
+		return err
+	}
+	if err := putConfig(cfgPath, []byte(txt), &rawBytes); err != nil {
 		return err
 	}
 

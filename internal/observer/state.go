@@ -59,6 +59,7 @@ const (
 
 // TurnRecord captures one passively observed Codex turn (zero extra upstream calls).
 type TurnRecord struct {
+	routeID                string    // Local routing generation, never read from a request header.
 	ReasoningEffort        string    `json:"reasoning_effort,omitempty"`
 	Signal                 Signal    `json:"safety_buffering_state"`
 	MetadataFrames         int       `json:"metadata_frames,omitempty"`
@@ -129,6 +130,8 @@ type AccountState struct {
 // StateSnapshot is persisted to disk so CLI and local status share it.
 // Top-level fields mirror the currently active account for backward compatibility.
 type StateSnapshot struct {
+	SelectedRoute           string    `json:"selected_route,omitempty"`
+	RoutePending            bool      `json:"route_pending,omitempty"`
 	EffortIssue             string    `json:"effort_issue,omitempty"`
 	Version                 int       `json:"version"`
 	AppVersion              string    `json:"app_version,omitempty"`
@@ -308,6 +311,7 @@ func IsFrontierSafetyBufferedModel(model string) bool {
 
 // StateStore manages thread-safe passive turn history persisted as atomic JSON.
 type StateStore struct {
+	routeID  string
 	mu       sync.Mutex
 	path     string
 	nowFn    func() time.Time
@@ -718,7 +722,7 @@ const (
 )
 
 func (s *StateStore) peekAlertLocked(rec TurnRecord) (AlertKind, string) {
-	if s.snapshot.InlineAlertsDisabled {
+	if rec.routeID != s.routeID || s.snapshot.InlineAlertsDisabled {
 		return AlertNone, ""
 	}
 	s.classifyLocked(&rec)
@@ -726,6 +730,9 @@ func (s *StateStore) peekAlertLocked(rec TurnRecord) (AlertKind, string) {
 		return AlertNone, ""
 	}
 	acct := s.snapshot.Accounts[s.normalizeAccountKey(rec.AccountKey)]
+	if s.snapshot.RoutePending {
+		acct = nil
+	}
 	if duplicateTurn(acct, rec, s.now()) {
 		return AlertNone, ""
 	}
@@ -804,6 +811,9 @@ func (s *StateStore) finishReply(rec TurnRecord, canNotify bool) *turnAlertInjec
 }
 
 func (s *StateStore) recordLocked(rec TurnRecord) {
+	if rec.routeID != s.routeID {
+		return
+	}
 	if rec.Timestamp == "" {
 		rec.Timestamp = s.now().Format(time.RFC3339)
 	}
@@ -811,6 +821,9 @@ func (s *StateStore) recordLocked(rec TurnRecord) {
 	s.ensureMapsLocked()
 	s.classifyLocked(&rec)
 	acct := s.getOrCreateAccountLocked(rec.AccountKey)
+	if s.snapshot.RoutePending && rec.FrontierModel {
+		resetWindow(acct)
+	}
 	prev := lastEvaluation(acct)
 	at, _ := time.Parse(time.RFC3339, rec.Timestamp)
 	same := sameWindow(prev, rec, at)
@@ -829,6 +842,11 @@ func (s *StateStore) recordLocked(rec TurnRecord) {
 // new model list, consume a second notice, or depend on the current wall clock.
 func (s *StateStore) applyRecordLocked(acct *AccountState, prev *TurnRecord, same bool, rec TurnRecord) {
 	if rec.FrontierModel {
+		if s.snapshot.RoutePending {
+			resetWindow(acct)
+			s.snapshot.RoutePending = false
+			same = false
+		}
 		acct.EffortIssue = ""
 		// Preserve pending recovery notice if the first recovered reply could not
 		// carry an inline banner (e.g., JSON or fenced code block) so the very next
@@ -995,6 +1013,9 @@ func (s *StateStore) syncTopLevelFromActiveLocked() {
 
 	s.snapshot.Stale = acct.Stale
 	s.snapshot.RecentTurns = acct.RecentTurns
+	if s.snapshot.RoutePending {
+		s.hidePreviousRouteLocked()
+	}
 }
 
 func (s *StateStore) cloneLocked() StateSnapshot {

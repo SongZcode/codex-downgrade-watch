@@ -8,7 +8,7 @@
 
 ## 安装或升级
 
-**Windows** 用户下载 [v1.7.0 双击升级包](https://github.com/SongZcode/codex-downgrade-watch/releases/download/v1.7.0/Codex-Downgrade-Watch-v1.7.0-Windows-x64.zip)。完全退出 Codex，解压后双击 EXE，按回车安装，再打开 Codex。已经安装的用户也可以在终端运行 `codex-downgrade-watch update`。
+**Windows** 用户下载 [v1.7.1 双击升级包](https://github.com/SongZcode/codex-downgrade-watch/releases/download/v1.7.1/Codex-Downgrade-Watch-v1.7.1-Windows-x64.zip)。完全退出 Codex，解压后双击 EXE，按回车安装，再打开 Codex。从旧版升级请按下方说明启用自动跟随。
 
 **macOS 和 Linux** 用户在 [发布页](https://github.com/SongZcode/codex-downgrade-watch/releases/latest) 选择对应系统和架构。以 Apple Silicon 为例。
 
@@ -19,7 +19,15 @@ chmod +x ./codex-downgrade-watch-darwin-arm64
 
 安装后不自动弹窗。需要查看时，再次双击同版本程序或运行 `codex-downgrade-watch ui`。小窗只给出「暂未发现降智」「疑似降智」「暂时无法判断」三种结果。点右上角铃铛可以关闭或开启对话提醒。
 
-切换提供商或登录路径后，重新运行安装向导。默认接入当前提供商。官方按量 API 暂不支持此项检测。卸载请运行 `codex-downgrade-watch uninstall`。
+## 官方登录和中转站
+
+**ChatGPT 官方登录**使用你当前的登录账号。插件将 Codex 的 Responses 请求经本机回环地址转发到 OpenAI，不需要复制登录令牌。请求和回复会经过本机插件。请勿将监听地址暴露到局域网或互联网。官方按量 API 不适用此检测。
+
+**使用中转站**时，在 Codex 中配置好兼容 Responses 的提供商，再运行安装程序即可。默认安装会在本机为官方线路和已配置的 Responses 提供商分别分配路径，保留各自的上游地址。切换默认提供商后，检测结果会等新线路的首个有效回复。旧窗口仍可能沿用之前的连接，必要时请重新打开对话。
+
+中转站可能过滤元数据。如果没有足够信息，面板会显示「暂时无法判断」。仅缺少普通响应头或缓存未命中不会触发提醒。中转站若重写模型名称，显示的型号也可能只是别名。
+
+从旧版本升级，请下载新版并重新运行安装，或在命令行升级后再运行 `codex-downgrade-watch install --upstream auto --daemon` 开启自动跟随。显式指定 `--upstream URL` 会固定上游。外部配置工具若移除插件注册，需要重新安装。使用 `codex-downgrade-watch doctor` 可在本机检查配置，无需请求模型。卸载请运行 `codex-downgrade-watch uninstall`。
 
 <details>
 <summary>更多选项与排查</summary>
@@ -40,7 +48,7 @@ codex-downgrade-watch status --verbose      # 排查兼容性
 codex-downgrade-watch clear                 # 清除所有账号的本机记录
 ```
 
-安装程序会备份 `config.toml`。双击安装默认只监听本机，启动后台检测，并注册本地 Codex 插件。`--autostart` 可选登录自启，`--no-path` 禁止修改用户 PATH。自定义提供商可以指定 `--upstream`。本机中转须明确指定不同于插件的端口。多个配置档单独覆盖的路由需要分别核对。
+安装程序会备份 `config.toml`。双击安装默认只监听本机，启动后台检测，并注册本地 Codex 插件。`--autostart` 可选登录自启，`--no-path` 禁止修改用户 PATH。本机中转须使用不同于插件的端口。自动模式会把提供商名称和原地址写入本机配置，方便恢复。多个配置档单独覆盖的路由需要分别核对。
 
 </details>
 

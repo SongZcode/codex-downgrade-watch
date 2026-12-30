@@ -301,6 +301,9 @@ func (s *StateStore) observeEffortError(r TurnRecord, payload []byte) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if r.routeID != s.routeID {
+		return
+	}
 	acct := s.getOrCreateAccountLocked(r.AccountKey)
 	acct.EffortIssue = "上游拒绝了 reasoning.effort=" + r.ReasoningEffort + "。本次请求未完成，未计入检测。"
 	if r.ReasoningEffort == "persistent" {

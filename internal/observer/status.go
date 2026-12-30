@@ -80,8 +80,12 @@ type dashboardView struct {
 }
 
 func (s *StateStore) dashboardLocked(a *AccountState) dashboardView {
+	outcome := a.Outcome()
+	if a.AccountKey == s.snapshot.ActiveAccountKey {
+		outcome = s.snapshot.Outcome()
+	}
 	return dashboardView{
-		Outcome: a.Outcome(), AppVersion: s.snapshot.AppVersion,
+		Outcome: outcome, AppVersion: s.snapshot.AppVersion,
 		InlineAlertsDisabled: s.snapshot.InlineAlertsDisabled,
 		ChangesOnly:          s.snapshot.ChangesOnly, PendingSimulation: s.snapshot.PendingSimulation,
 		StorageIssue: s.snapshot.StorageIssue,

@@ -39,7 +39,7 @@ func runInteractiveWizard() error {
 	}
 
 	if cfg := loadWatchConfig(home); cfg.ProviderName != "" {
-		if cur := localProxyURLForUpstream(cfg.ListenAddr, cfg.UpstreamURL); detectProviderBaseURL(rawToml, activeProvider) == cur || detectTopLevelString(rawToml, "openai_base_url") == cur {
+		if cur := cfg.localRoute(); detectProviderBaseURL(rawToml, activeProvider) == cur || detectTopLevelString(rawToml, "openai_base_url") == cur {
 			detectedUpstream = displayUpstream(cfg.UpstreamURL)
 		}
 		fmt.Printf("已安装旧版。请先退出 Codex，再按回车升级。\n")

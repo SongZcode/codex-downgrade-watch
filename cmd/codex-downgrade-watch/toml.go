@@ -242,6 +242,18 @@ func detectTopLevelString(tomlText, key string) string {
 	return ""
 }
 
+func replaceTOMLValue(line, raw, value, fallback string) string {
+	i := strings.LastIndex(stripTOMLComment(line), raw)
+	if i < 0 || raw == "" {
+		return fallback
+	}
+	replacement := strconv.Quote(value)
+	if raw[0] == '\'' && !strings.ContainsAny(value, "'\n\r") {
+		replacement = "'" + value + "'"
+	}
+	return line[:i] + replacement + line[i+len(raw):]
+}
+
 func setTopLevelString(tomlText, key, value string) string {
 	lines := normalizeLines(tomlText)
 	kvLine := fmt.Sprintf(`%s = %q`, key, value)
@@ -251,8 +263,8 @@ func setTopLevelString(tomlText, key, value string) string {
 			firstSection = i
 			break
 		}
-		if k, _, ok := parseTOMLKV(line); ok && k == key {
-			lines[i] = kvLine
+		if k, rv, ok := parseTOMLKV(line); ok && k == key {
+			lines[i] = replaceTOMLValue(line, rv, value, kvLine)
 			return strings.Join(lines, "\n")
 		}
 	}
@@ -331,8 +343,8 @@ func rewriteProviderBaseURL(tomlText, provider, newURL string) string {
 			continue
 		}
 		if inTarget {
-			if k, _, ok := parseTOMLKV(line); ok && k == "base_url" {
-				lines[i] = fmt.Sprintf(`base_url = %q`, newURL)
+			if k, rv, ok := parseTOMLKV(line); ok && k == "base_url" {
+				lines[i] = replaceTOMLValue(line, rv, newURL, fmt.Sprintf(`base_url = %q`, newURL))
 				return strings.Join(lines, "\n")
 			}
 		}
