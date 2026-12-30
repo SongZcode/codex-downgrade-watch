@@ -4,12 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -51,13 +48,11 @@ const (
 type AlertKind string
 
 const (
-	AlertNone            AlertKind = ""
-	AlertWelcome         AlertKind = "welcome"
-	AlertMissing         AlertKind = "signal_missing"
-	AlertStillMissing    AlertKind = "signal_still_missing"
-	AlertModelMismatch   AlertKind = "model_mismatch"
-	AlertRecovered       AlertKind = "recovered"
-	AlertUnverifiedRelay AlertKind = "unverified_relay"
+	AlertNone          AlertKind = ""
+	AlertMissing       AlertKind = "signal_missing"
+	AlertStillMissing  AlertKind = "signal_still_missing"
+	AlertModelMismatch AlertKind = "model_mismatch"
+	AlertRecovered     AlertKind = "recovered"
 
 	AlertSimulated AlertKind = "simulated"
 )
@@ -167,14 +162,14 @@ type StateSnapshot struct {
 	Retesting               bool      `json:"retesting,omitempty"`
 	RetestRequestedAt       string    `json:"retest_requested_at,omitempty"`
 	PendingSimulation       string    `json:"pending_simulation,omitempty"` // "", "downgraded", "still", "recovered"
-	WelcomePending          bool      `json:"welcome_pending,omitempty"`
 	InlineAlertsDisabled    bool      `json:"inline_alerts_disabled,omitempty"`
+	ChangesOnly             bool      `json:"changes_only"`
+	StorageIssue            string    `json:"storage_issue,omitempty"`
 
-	Stale                      bool                     `json:"stale,omitempty"`
-	UnverifiedNoticedUpstreams map[string]bool          `json:"unverified_noticed_upstreams,omitempty"`
-	LearnedFrontierModels      map[string]bool          `json:"learned_frontier_models,omitempty"`
-	Accounts                   map[string]*AccountState `json:"accounts,omitempty"`
-	RecentTurns                []TurnRecord             `json:"recent_turns"`
+	Stale                 bool                     `json:"stale,omitempty"`
+	LearnedFrontierModels map[string]bool          `json:"learned_frontier_models,omitempty"`
+	Accounts              map[string]*AccountState `json:"accounts,omitempty"`
+	RecentTurns           []TurnRecord             `json:"recent_turns"`
 }
 
 // AccountFingerprint derives a short irreversible account bucket identifier from
@@ -317,6 +312,9 @@ type StateStore struct {
 	path     string
 	nowFn    func() time.Time
 	snapshot StateSnapshot
+	revision uint64
+	disk     stateDisk
+	cache    statusCache
 }
 
 func newEmptyAccountState(accountKey, label string) *AccountState {
@@ -330,25 +328,31 @@ func newEmptyAccountState(accountKey, label string) *AccountState {
 }
 
 func NewStateStore(path, listenAddr, upstreamURL string) (*StateStore, error) {
+	if upstreamURL != "" {
+		if _, err := ParseUpstream(upstreamURL, listenAddr); err != nil {
+			return nil, err
+		}
+	}
 	s := &StateStore{
 		path:  path,
 		nowFn: time.Now,
 		snapshot: StateSnapshot{
-			Version:                    6,
-			ListenAddr:                 listenAddr,
-			UpstreamURL:                upstreamURL,
-			ActiveAccountKey:           DefaultAccountKey,
-			ActiveAccountLabel:         "账号 #1",
-			AccountCount:               1,
-			OverallVerdict:             VerdictNoData,
-			OverallSummary:             "等待下一次正常对话。检测不会额外发送模型请求。",
-			UnverifiedNoticedUpstreams: map[string]bool{},
-			LearnedFrontierModels:      map[string]bool{},
-			Accounts:                   map[string]*AccountState{},
-			RecentTurns:                []TurnRecord{},
+			Version:               6,
+			ListenAddr:            listenAddr,
+			UpstreamURL:           upstreamURL,
+			ActiveAccountKey:      DefaultAccountKey,
+			ActiveAccountLabel:    "账号 #1",
+			AccountCount:          1,
+			OverallVerdict:        VerdictNoData,
+			OverallSummary:        "等待下一次正常对话。检测不会额外发送模型请求。",
+			ChangesOnly:           true,
+			LearnedFrontierModels: map[string]bool{},
+			Accounts:              map[string]*AccountState{},
+			RecentTurns:           []TurnRecord{},
 		},
 	}
-	if existing, err := LoadSnapshot(path); err == nil && existing != nil {
+	existing, loadErr := LoadSnapshot(path)
+	if loadErr == nil && existing != nil {
 		s.snapshot = *existing
 		s.snapshot.Version = 6
 		s.ensureMapsLocked()
@@ -362,7 +366,6 @@ func NewStateStore(path, listenAddr, upstreamURL string) (*StateStore, error) {
 		if existing.Version < 6 {
 			// v5 persisted only a boolean. Never treat its false values as fresh evidence.
 			s.snapshot.PendingSimulation = ""
-			s.snapshot.UnverifiedNoticedUpstreams = map[string]bool{}
 			s.snapshot.LearnedFrontierModels = map[string]bool{}
 			for _, a := range s.snapshot.Accounts {
 				a.SignalMissingSince, a.RecoveredAt, a.LastSignalMissingSince, a.LastAlertedAt = "", "", "", ""
@@ -376,20 +379,23 @@ func NewStateStore(path, listenAddr, upstreamURL string) (*StateStore, error) {
 				}
 			}
 		}
+		s.clearQuietRecoveryLocked()
 		s.recomputeAllAccountsLocked()
 		s.syncTopLevelFromActiveLocked()
 	} else {
 		s.snapshot.Accounts[DefaultAccountKey] = newEmptyAccountState(DefaultAccountKey, "账号 #1")
 		s.syncTopLevelFromActiveLocked()
 	}
+	// Forwarding must still work if local history becomes unreadable. Never
+	// replace an unreadable file with an empty one on startup.
+	if path != "" && loadErr != nil && !os.IsNotExist(loadErr) {
+		s.disk.readOnly = true
+	}
 	_ = s.persistLocked()
 	return s, nil
 }
 
 func (s *StateStore) ensureMapsLocked() {
-	if s.snapshot.UnverifiedNoticedUpstreams == nil {
-		s.snapshot.UnverifiedNoticedUpstreams = map[string]bool{}
-	}
 	if s.snapshot.LearnedFrontierModels == nil {
 		s.snapshot.LearnedFrontierModels = map[string]bool{}
 	}
@@ -439,7 +445,18 @@ func (s *StateStore) migrateLegacyAccountLocked() {
 }
 
 func (s *StateStore) nextAccountLabelLocked() string {
-	return fmt.Sprintf("账号 #%d", len(s.snapshot.Accounts)+1)
+	used := make(map[string]bool, len(s.snapshot.Accounts))
+	for _, a := range s.snapshot.Accounts {
+		if a != nil {
+			used[a.Label] = true
+		}
+	}
+	for i := 1; ; i++ {
+		label := fmt.Sprintf("账号 #%d", i)
+		if !used[label] {
+			return label
+		}
+	}
 }
 
 func (s *StateStore) normalizeAccountKey(key string) string {
@@ -486,7 +503,12 @@ func (s *StateStore) pruneOldAccountsLocked(keepKey string) {
 		}
 		list = append(list, item{key: k, ts: a.UpdatedAt})
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].ts < list[j].ts })
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].ts == list[j].ts {
+			return list[i].key < list[j].key
+		}
+		return list[i].ts < list[j].ts
+	})
 	for len(s.snapshot.Accounts) > MaxTrackedAccounts && len(list) > 0 {
 		delete(s.snapshot.Accounts, list[0].key)
 		list = list[1:]
@@ -529,44 +551,12 @@ func (s *StateStore) now() time.Time {
 	return time.Now().UTC()
 }
 
-func LoadSnapshot(path string) (*StateSnapshot, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var snap StateSnapshot
-	if err := json.Unmarshal(raw, &snap); err != nil {
-		return nil, err
-	}
-	if snap.RecentTurns == nil {
-		snap.RecentTurns = []TurnRecord{}
-	}
-	if snap.UnverifiedNoticedUpstreams == nil {
-		snap.UnverifiedNoticedUpstreams = map[string]bool{}
-	}
-	if snap.LearnedFrontierModels == nil {
-		snap.LearnedFrontierModels = map[string]bool{}
-	}
-	return &snap, nil
-}
-
 // SetAppVersion stamps the running plugin version into the snapshot for UI/diagnostics.
 func (s *StateStore) SetAppVersion(v string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.snapshot.AppVersion = strings.TrimSpace(v)
 	_ = s.persistLocked()
-}
-
-// ArmWelcome enables the one-time gentle activation notice on the first normal
-// frontier turn after a fresh install.
-func (s *StateStore) ArmWelcome() StateSnapshot {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.snapshot.WelcomePending = true
-	s.snapshot.UpdatedAt = s.now().Format(time.RFC3339)
-	_ = s.persistLocked()
-	return s.cloneLocked()
 }
 
 // InlineAlertsDisabled reports whether inline alerts are currently muted.
@@ -606,15 +596,39 @@ func formatElapsedZH(sinceISO string, now time.Time) string {
 
 // SetInlineAlertsEnabled toggles whether inline alerts are appended to Codex replies.
 func (s *StateStore) SetInlineAlertsEnabled(enabled bool) StateSnapshot {
+	return s.setAlertPolicy(enabled, nil)
+}
+
+func (s *StateStore) setAlertPolicy(enabled bool, changesOnly *bool) StateSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if changesOnly != nil {
+		s.snapshot.ChangesOnly = *changesOnly
+	}
 	s.snapshot.InlineAlertsDisabled = !enabled
+	s.clearQuietRecoveryLocked()
 	if !enabled {
 		s.snapshot.PendingSimulation = ""
 	}
 	s.snapshot.UpdatedAt = s.now().Format(time.RFC3339)
 	_ = s.persistLocked()
 	return s.cloneLocked()
+}
+
+func (s *StateStore) clearQuietRecoveryLocked() {
+	if s.snapshot.InlineAlertsDisabled || s.snapshot.ChangesOnly {
+		s.snapshot.PendingRecoveryNotice = false
+		for _, a := range s.snapshot.Accounts {
+			if a != nil {
+				a.PendingRecoveryNotice = false
+			}
+		}
+	}
+}
+
+// SetAlertPolicy enables notices and chooses whether to repeat ongoing ones.
+func (s *StateStore) SetAlertPolicy(changesOnly bool) StateSnapshot {
+	return s.setAlertPolicy(true, &changesOnly)
 }
 
 // SetSimulation arms a one-shot simulated inline alert for end-to-end visual testing
@@ -658,7 +672,10 @@ func lastEvaluation(a *AccountState) *TurnRecord {
 }
 
 func sameWindow(prev *TurnRecord, rec TurnRecord, now time.Time) bool {
-	if prev == nil || prev.scope() != rec.scope() {
+	if prev == nil || prev.Transport != rec.Transport ||
+		!strings.EqualFold(prev.Upstream, rec.Upstream) ||
+		(prev.Path != "" && rec.Path != "" && strings.TrimRight(prev.Path, "/") != strings.TrimRight(rec.Path, "/")) ||
+		!strings.EqualFold(firstNonEmpty(prev.RequestedModel, prev.ResponseModel), firstNonEmpty(rec.RequestedModel, rec.ResponseModel)) {
 		return false
 	}
 	last, err := time.Parse(time.RFC3339, prev.Timestamp)
@@ -691,6 +708,15 @@ func (s *StateStore) peekAlert(rec TurnRecord) (AlertKind, string) {
 	return s.peekAlertLocked(rec)
 }
 
+const (
+	missingFooter      = "\n\n> ⚠️ **疑似降智** · 已连续两轮检测到异常。"
+	mismatchFooter     = "\n\n> ⚠️ **疑似降智** · 返回的模型可能低于所选型号。"
+	recoveredFooter    = "\n\n> ✅ **暂未发现降智** · 本轮已恢复正常。"
+	simMissingFooter   = "\n\n> ⚠️ **疑似降智（演练）** · 这只是提醒预览。"
+	simStillFooter     = "\n\n> ⚠️ **仍疑似降智（演练）** · 这只是提醒预览。"
+	simRecoveredFooter = "\n\n> ✅ **暂未发现降智（演练）** · 这只是提醒预览。"
+)
+
 func (s *StateStore) peekAlertLocked(rec TurnRecord) (AlertKind, string) {
 	if s.snapshot.InlineAlertsDisabled {
 		return AlertNone, ""
@@ -705,40 +731,36 @@ func (s *StateStore) peekAlertLocked(rec TurnRecord) (AlertKind, string) {
 	}
 	switch s.snapshot.PendingSimulation {
 	case "downgraded":
-		return AlertSimulated, "\n\n> ⚠️ **【信号提醒·演练】** 连续两轮缺少安全缓冲字段，无法据此确定实际模型。"
+		return AlertSimulated, simMissingFooter
 	case "still":
-		return AlertSimulated, "\n\n> ⚠️ **【信号提醒·演练】** 仍未观察到安全缓冲字段。"
+		return AlertSimulated, simStillFooter
 	case "recovered":
-		return AlertSimulated, "\n\n> 🟢 **【信号恢复·演练】** 已重新观察到安全缓冲开启。"
+		return AlertSimulated, simRecoveredFooter
 	}
 	prev := lastEvaluation(acct)
 	same := sameWindow(prev, rec, s.now())
 	switch rec.Verdict {
 	case VerdictNormal:
-		if same && (acct.LastAlertKind == AlertMissing || acct.PendingRecoveryNotice) {
-			return AlertRecovered, "\n\n> 🟢 **【信号恢复】** 本次重新观察到安全缓冲开启。"
-		}
-		if s.snapshot.WelcomePending {
-			return AlertWelcome, "\n\n> 🛡️ *Codex 降智检测已生效，已观察到安全缓冲信号。*"
+		if !s.snapshot.ChangesOnly && same && (acct.LastAlertKind == AlertMissing || acct.PendingRecoveryNotice) {
+			return AlertRecovered, recoveredFooter
 		}
 	case VerdictModelMismatch:
-		if !same || acct.LastAlertKind != AlertModelMismatch {
-			return AlertModelMismatch, "\n\n> ⚠️ **【模型名称不一致】** 上游报告的模型与请求不同，请在检测看板核对路由和模型别名。"
+		if rec.lowerReportedModel() && (!same || acct.LastAlertKind != AlertModelMismatch) {
+			return AlertModelMismatch, mismatchFooter
 		}
 	case VerdictSuspect:
 		if same && acct.ConsecutiveMisses >= 1 {
 			if acct.LastAlertKind != AlertMissing {
-				return AlertMissing, "\n\n> ⚠️ **【信号提醒】** 连续多轮未收到安全缓冲字段，可能与路由或转发有关，尚不能确认模型切换。"
+				return AlertMissing, missingFooter
+			}
+			if s.snapshot.ChangesOnly {
+				return AlertNone, ""
 			}
 			since := acct.SignalMissingSince
 			if since == "" && prev != nil {
 				since = prev.Timestamp
 			}
-			return AlertStillMissing, fmt.Sprintf("\n\n> 🔴 *仍处于降智状态（已持续 %s）*", formatElapsedZH(since, s.now()))
-		}
-	case VerdictUnverifiedRelay:
-		if same && prev.Verdict == VerdictUnverifiedRelay && !s.snapshot.UnverifiedNoticedUpstreams[normalizeHost(rec.Upstream)] {
-			return AlertUnverifiedRelay, "\n\n> ℹ️ **【检测信息不足】** 未收到可用的安全缓冲信息，暂时无法判断。"
+			return AlertStillMissing, fmt.Sprintf("\n\n> ⚠️ *仍疑似降智，已持续 %s。*", formatElapsedZH(since, s.now()))
 		}
 	}
 	return AlertNone, ""
@@ -751,6 +773,19 @@ func (s *StateStore) Record(rec TurnRecord) StateSnapshot {
 	return s.cloneLocked()
 }
 
+// The common path commits without parsing any final answer text. If a
+// notice is due, inspect the bounded tail outside the lock, then recheck
+// under the lock in finishReply in case another reply already showed it.
+func (s *StateStore) recordIfSilent(rec TurnRecord) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if kind, _ := s.peekAlertLocked(rec); kind != AlertNone {
+		return false
+	}
+	s.recordLocked(rec)
+	return true
+}
+
 // Commit the notice and the completed observation together. Concurrent replies
 // cannot claim the same one-shot notice. No network I/O runs under this lock.
 func (s *StateStore) finishReply(rec TurnRecord, canNotify bool) *turnAlertInjector {
@@ -759,7 +794,9 @@ func (s *StateStore) finishReply(rec TurnRecord, canNotify bool) *turnAlertInjec
 	var inj *turnAlertInjector
 	if canNotify {
 		kind, text := s.peekAlertLocked(rec)
-		inj = newTurnAlertInjector(kind, text)
+		if kind != AlertNone && text != "" {
+			inj = &turnAlertInjector{kind: kind, text: text}
+		}
 		rec.AlertKind = kind
 	}
 	s.recordLocked(rec)
@@ -780,19 +817,26 @@ func (s *StateStore) recordLocked(rec TurnRecord) {
 	if rec.FrontierModel && duplicateTurn(acct, rec, at) {
 		return
 	}
+	if rec.Verdict == VerdictSuspect && same && acct.ConsecutiveMisses >= 1 {
+		rec.Verdict = VerdictSignalMissing
+		rec.Note = "连续多轮缺少安全缓冲字段"
+	}
+	s.applyRecordLocked(acct, prev, same, rec)
+	s.persistTurnLocked(rec)
+}
+
+// Replaying the bounded on-disk tail must not reclassify observations with a
+// new model list, consume a second notice, or depend on the current wall clock.
+func (s *StateStore) applyRecordLocked(acct *AccountState, prev *TurnRecord, same bool, rec TurnRecord) {
 	if rec.FrontierModel {
 		acct.EffortIssue = ""
-		if rec.Verdict == VerdictSuspect && same && acct.ConsecutiveMisses >= 1 {
-			rec.Verdict = VerdictSignalMissing
-			rec.Note = "连续多轮缺少安全缓冲字段"
-		}
 		// Preserve pending recovery notice if the first recovered reply could not
 		// carry an inline banner (e.g., JSON or fenced code block) so the very next
 		// normal prose reply still notifies the user of recovery.
-		hadActiveMissingAlert := same && (acct.LastAlertKind == AlertMissing || acct.PendingRecoveryNotice)
+		hadActiveMissingAlert := !s.snapshot.ChangesOnly && !s.snapshot.InlineAlertsDisabled && same && (acct.LastAlertKind == AlertMissing || acct.PendingRecoveryNotice)
 		// Retain an alert only while its exact condition is uninterrupted.
 		continuing := (rec.Verdict == VerdictSignalMissing && acct.LastAlertKind == AlertMissing) ||
-			(rec.Verdict == VerdictModelMismatch && acct.LastAlertKind == AlertModelMismatch)
+			(rec.Verdict == VerdictModelMismatch && acct.LastAlertKind == AlertModelMismatch && rec.lowerReportedModel())
 		if !same || !continuing {
 			acct.LastAlertedAt, acct.LastAlertKind = "", AlertNone
 		}
@@ -811,7 +855,7 @@ func (s *StateStore) recordLocked(rec TurnRecord) {
 		}
 		if rec.Verdict != VerdictSignalMissing {
 			acct.SignalMissingSince = ""
-		} else if acct.SignalMissingSince == "" {
+		} else if acct.SignalMissingSince == "" && prev != nil {
 			acct.SignalMissingSince = prev.Timestamp
 		}
 		acct.Retesting = false
@@ -820,13 +864,8 @@ func (s *StateStore) recordLocked(rec TurnRecord) {
 	switch rec.AlertKind {
 	case AlertSimulated:
 		s.snapshot.PendingSimulation = ""
-	case AlertWelcome:
-		s.snapshot.WelcomePending = false
 	case AlertRecovered:
-		s.snapshot.WelcomePending = false
 		acct.PendingRecoveryNotice = false
-	case AlertUnverifiedRelay:
-		s.snapshot.UnverifiedNoticedUpstreams[normalizeHost(rec.Upstream)] = true
 	case AlertMissing, AlertModelMismatch:
 		acct.LastAlertedAt = rec.Timestamp
 		acct.LastAlertKind = rec.AlertKind
@@ -835,24 +874,35 @@ func (s *StateStore) recordLocked(rec TurnRecord) {
 		acct.LastAlertKind = AlertMissing
 	}
 	acct.UpstreamHost = normalizeHost(rec.Upstream)
-	acct.RecentTurns = append(acct.RecentTurns, rec)
-	if len(acct.RecentTurns) > MaxRecordedTurns {
-		acct.RecentTurns = acct.RecentTurns[len(acct.RecentTurns)-MaxRecordedTurns:]
+	if len(acct.RecentTurns) >= MaxRecordedTurns {
+		acct.RecentTurns[0] = TurnRecord{}
+		acct.RecentTurns = acct.RecentTurns[len(acct.RecentTurns)-MaxRecordedTurns+1:]
 	}
+	acct.RecentTurns = append(acct.RecentTurns, rec)
 	acct.UpdatedAt = rec.Timestamp
 	s.snapshot.ActiveAccountKey = acct.AccountKey
 	s.snapshot.UpdatedAt = rec.Timestamp
 	s.recomputeAccountLocked(acct)
 	s.syncTopLevelFromActiveLocked()
-	_ = s.persistLocked()
 }
 
 // StartRetest starts a new evaluation window without deleting history.
 func (s *StateStore) StartRetest() StateSnapshot {
+	snap, _ := s.retestAccount("")
+	return snap
+}
+
+func (s *StateStore) retestAccount(key string) (StateSnapshot, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if key == "" {
+		key = s.snapshot.ActiveAccountKey
+	}
+	acct := s.snapshot.Accounts[key]
+	if acct == nil {
+		return StateSnapshot{}, false
+	}
 	nowStr := s.now().Format(time.RFC3339)
-	acct := s.activeAccountLocked()
 	if n := len(acct.RecentTurns); n > 0 {
 		acct.RecentTurns[n-1].ResetAfter = true
 	}
@@ -868,7 +918,25 @@ func (s *StateStore) StartRetest() StateSnapshot {
 	s.recomputeAccountLocked(acct)
 	s.syncTopLevelFromActiveLocked()
 	_ = s.persistLocked()
-	return s.cloneLocked()
+	return s.cloneLocked(), true
+}
+
+// Erase exactly the selected history. Keep its label stable for subsequent
+// turns and leave the active routing, other accounts and preferences alone.
+func (s *StateStore) clearAccount(key string) (StateSnapshot, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.snapshot.Accounts[key]
+	if a == nil {
+		return StateSnapshot{}, false
+	}
+	a = newEmptyAccountState(key, a.Label)
+	a.UpdatedAt = s.now().Format(time.RFC3339)
+	s.snapshot.Accounts[key] = a
+	s.snapshot.UpdatedAt = a.UpdatedAt
+	s.syncTopLevelFromActiveLocked()
+	_ = s.persistLocked()
+	return s.cloneLocked(), true
 }
 
 // Clear wipes observed account history (for switching to a clean slate or relay).
@@ -876,10 +944,8 @@ func (s *StateStore) Clear() StateSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	nowStr := s.now().Format(time.RFC3339)
-	s.snapshot.UnverifiedNoticedUpstreams = map[string]bool{}
 	s.snapshot.PendingSimulation = ""
 	s.snapshot.LearnedFrontierModels = map[string]bool{}
-	s.snapshot.WelcomePending = false
 	s.snapshot.Accounts = map[string]*AccountState{
 		DefaultAccountKey: newEmptyAccountState(DefaultAccountKey, "账号 #1"),
 	}
@@ -893,10 +959,7 @@ func (s *StateStore) Clear() StateSnapshot {
 func (s *StateStore) Snapshot() StateSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	acct := s.activeAccountLocked()
-	s.recomputeAccountStaleLocked(acct)
-	s.buildAccountSummaryLocked(acct)
-	s.syncTopLevelFromActiveLocked()
+	s.refreshStaleLocked()
 	return s.cloneLocked()
 }
 
@@ -926,6 +989,7 @@ func (s *StateStore) syncTopLevelFromActiveLocked() {
 	s.snapshot.LastSignalMissingSince = acct.LastSignalMissingSince
 	s.snapshot.LastAlertedAt = acct.LastAlertedAt
 	s.snapshot.LastAlertKind = acct.LastAlertKind
+	s.snapshot.PendingRecoveryNotice = acct.PendingRecoveryNotice
 	s.snapshot.Retesting = acct.Retesting
 	s.snapshot.RetestRequestedAt = acct.RetestRequestedAt
 
@@ -936,12 +1000,6 @@ func (s *StateStore) syncTopLevelFromActiveLocked() {
 func (s *StateStore) cloneLocked() StateSnapshot {
 	cp := s.snapshot
 	cp.RecentTurns = append([]TurnRecord(nil), s.snapshot.RecentTurns...)
-	if s.snapshot.UnverifiedNoticedUpstreams != nil {
-		cp.UnverifiedNoticedUpstreams = make(map[string]bool, len(s.snapshot.UnverifiedNoticedUpstreams))
-		for k, v := range s.snapshot.UnverifiedNoticedUpstreams {
-			cp.UnverifiedNoticedUpstreams[k] = v
-		}
-	}
 	if s.snapshot.LearnedFrontierModels != nil {
 		cp.LearnedFrontierModels = make(map[string]bool, len(s.snapshot.LearnedFrontierModels))
 		for k, v := range s.snapshot.LearnedFrontierModels {
@@ -1010,16 +1068,17 @@ func (s *StateStore) recomputeAccountLocked(acct *AccountState) {
 		if !t.FrontierModel || t.Verdict == VerdictSkipped {
 			continue
 		}
-		stamp, _ := time.Parse(time.RFC3339, t.Timestamp)
-		if !sameWindow(prev, *t, stamp) {
-			acct.ConsecutiveMisses = 0
-		}
-		prev = t
 		acct.LastModel = firstNonEmpty(t.RequestedModel, t.ResponseModel)
 		acct.LastCheckedAt = t.Timestamp
 		acct.OverallVerdict = t.Verdict
 		switch t.Verdict {
 		case VerdictSuspect, VerdictSignalMissing:
+			if acct.ConsecutiveMisses > 0 {
+				stamp, _ := time.Parse(time.RFC3339, t.Timestamp)
+				if !sameWindow(prev, *t, stamp) {
+					acct.ConsecutiveMisses = 0
+				}
+			}
 			acct.FrontierTurns++
 			acct.FrontierMissingTurns++
 			acct.ConsecutiveMisses++
@@ -1035,6 +1094,7 @@ func (s *StateStore) recomputeAccountLocked(acct *AccountState) {
 				acct.FrontierUnverifiedTurns++
 			}
 		}
+		prev = t
 	}
 	s.recomputeAccountStaleLocked(acct)
 	s.buildAccountSummaryLocked(acct)
@@ -1062,36 +1122,4 @@ func (s *StateStore) buildAccountSummaryLocked(acct *AccountState) {
 	if acct.Stale {
 		acct.OverallSummary = "记录已超过 24 小时，请等待新对话，以下仅为历史结果。" + acct.OverallSummary
 	}
-}
-
-func (s *StateStore) persistLocked() error {
-	if s.path == "" {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
-		return err
-	}
-	raw, err := json.MarshalIndent(s.snapshot, "", "  ")
-	if err != nil {
-		return err
-	}
-	tmp := fmt.Sprintf("%s.%d.%d.tmp", s.path, os.Getpid(), time.Now().UnixNano())
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	var lastErr error
-	attempts := 1
-	if runtime.GOOS == "windows" {
-		attempts = 5
-	}
-	for i := 0; i < attempts; i++ {
-		if err := os.Rename(tmp, s.path); err == nil {
-			return nil
-		} else {
-			lastErr = err
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	_ = os.Remove(tmp)
-	return lastErr
 }

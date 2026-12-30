@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+
+	"codex-downgrade-watch/internal/observer"
 )
 
 const (
@@ -11,13 +13,6 @@ const (
 	pluginName            = "codex-downgrade-watch"
 	pluginFullID          = pluginName + "@" + pluginMarketplaceName
 )
-
-const pluginLogoSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
-  <rect width="64" height="64" rx="14" fill="#059669"/>
-  <path d="M32 11L15 18.5V31.5C15 42.4 22.3 51.8 32 54.5C41.7 51.8 49 42.4 49 31.5V18.5L32 11Z" fill="#ecfdf5"/>
-  <path d="M24 33L29.5 38.5L41 26.5" fill="none" stroke="#059669" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
-</svg>
-`
 
 // installNativeCodexPlugin creates both the local Codex marketplace directory
 // and the pre-populated plugin cache entry so the plugin appears natively in
@@ -103,7 +98,7 @@ func writePluginBundle(rootDir, absBin, absHome, ver string) error {
 	pluginManifest := map[string]any{
 		"name":        pluginName,
 		"version":     ver,
-		"description": "被动观察 Codex 的安全缓冲字段和模型名称，不发送额外测试请求。",
+		"description": "疑似降智时在 Codex 回复末尾提醒一次，正常时不打扰。",
 		"author": map[string]any{
 			"name": "SongZcode",
 			"url":  "https://github.com/SongZcode",
@@ -117,13 +112,13 @@ func writePluginBundle(rootDir, absBin, absHome, ver string) error {
 			"logo":             "./assets/logo.svg",
 			"logoDark":         "./assets/logo.svg",
 			"displayName":      "Codex 降智检测",
-			"shortDescription": "连续缺少安全缓冲字段或模型名称不一致时提醒",
-			"longDescription":  "仅观察现有对话的响应元数据。连续缺少安全缓冲字段或模型名称不一致时提醒，可在本地看板静音。单个字段无法证明实际模型身份。",
+			"shortDescription": "异常时在对话末尾提醒一次，正常时保持安静",
+			"longDescription":  "照常使用 Codex 即可。疑似降智时会在对话中提醒一次，无需打开窗口，也不会自动发送测试题。",
 			"developerName":    "SongZcode",
 			"category":         "Developer Tools",
 			"capabilities":     []string{"Read"},
 			"websiteURL":       "https://github.com/SongZcode/codex-downgrade-watch",
-			"brandColor":       "#059669",
+			"brandColor":       "#087c68",
 			"screenshots":      []string{},
 		},
 	}
@@ -154,7 +149,7 @@ func writePluginBundle(rootDir, absBin, absHome, ver string) error {
 		return err
 	}
 
-	return os.WriteFile(filepath.Join(rootDir, "assets", "logo.svg"), []byte(pluginLogoSVG), 0o600)
+	return os.WriteFile(filepath.Join(rootDir, "assets", "logo.svg"), []byte(observer.DashboardIcon), 0o600)
 }
 
 func removeNativeCodexPlugin(codexHome string) {

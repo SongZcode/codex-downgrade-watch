@@ -66,6 +66,8 @@ func TestPerAccountIsolation_NoCrossContaminationOrFalseRecovery(t *testing.T) {
 	defer upstream.Close()
 
 	store, _ := NewStateStore(filepath.Join(t.TempDir(), "acct_iso.json"), "127.0.0.1:0", upstream.URL+"/v1")
+	t.Cleanup(func() { _ = store.Close() })
+	store.SetAlertPolicy(false)
 	advance := useTestClock(store, t0)
 	proxy, _ := NewProxy(upstream.URL+"/v1", store)
 	front := httptest.NewServer(proxy)
@@ -89,7 +91,7 @@ func TestPerAccountIsolation_NoCrossContaminationOrFalseRecovery(t *testing.T) {
 	_ = sendAs("sk-account-A")
 	advance(time.Minute)
 	rawA2 := sendAs("sk-account-A")
-	if !strings.Contains(rawA2, "【信号提醒】") {
+	if !strings.Contains(rawA2, "疑似降智") {
 		t.Fatalf("expected Account A downgrade alert on 2nd miss, got: %s", rawA2)
 	}
 
@@ -110,20 +112,21 @@ func TestPerAccountIsolation_NoCrossContaminationOrFalseRecovery(t *testing.T) {
 	if body := sendAs("sk-account-A"); strings.Contains(body, "【") || store.Snapshot().ConsecutiveMisses != 1 {
 		t.Fatalf("stale warning after switching accounts: %s", body)
 	}
-	if !strings.Contains(sendAs("sk-account-A"), "【信号提醒】") {
+	if !strings.Contains(sendAs("sk-account-A"), "疑似降智") {
 		t.Fatal("no notice on two new misses")
 	}
 
 	emitSafety.Store(true)
 	advance(time.Hour)
 	rawARecovered := sendAs("sk-account-A")
-	if !strings.Contains(rawARecovered, "【信号恢复】") || strings.Contains(rawARecovered, "3 天") {
+	if !strings.Contains(rawARecovered, "暂未发现降智") || strings.Contains(rawARecovered, "3 天") {
 		t.Fatalf("expected signal recovery without stale duration, got: %s", rawARecovered)
 	}
 }
 
 func TestSelfLearningFrontierModel(t *testing.T) {
 	store, _ := NewStateStore(filepath.Join(t.TempDir(), "learn.json"), "127.0.0.1:0", "https://chatgpt.com/backend-api/codex")
+	t.Cleanup(func() { _ = store.Close() })
 
 	// Future unknown model returns safety-buffering: true once -> auto-learned!
 	s1 := store.Record(TurnRecord{
@@ -147,7 +150,7 @@ func TestSelfLearningFrontierModel(t *testing.T) {
 		CodexHeadersObserved: true,
 	})
 	kind, text := store.peekAlert(TurnRecord{Transport: "websocket", RequestedModel: "gpt-9-supernova", Upstream: "chatgpt.com", MetadataObserved: true})
-	if kind != AlertMissing || !strings.Contains(text, "【信号提醒】") {
+	if kind != AlertMissing || !strings.Contains(text, "疑似降智") {
 		t.Fatalf("auto-learned model must trigger downgrade alert on 2nd miss: kind=%s text=%q", kind, text)
 	}
 }
@@ -193,6 +196,7 @@ func TestStripAlertsFromRequestJSON_HTTPZstdAndWebSocket(t *testing.T) {
 	defer upstream.Close()
 
 	store, _ := NewStateStore(filepath.Join(t.TempDir(), "strip_http.json"), "127.0.0.1:0", upstream.URL+"/v1")
+	t.Cleanup(func() { _ = store.Close() })
 	proxy, _ := NewProxy(upstream.URL+"/v1", store)
 	front := httptest.NewServer(proxy)
 	defer front.Close()
@@ -220,14 +224,14 @@ func TestStripAlertsFromRequestJSON_HTTPZstdAndWebSocket(t *testing.T) {
 	}
 }
 
-func TestSmartAlerts_Welcome_UnverifiedOnce_CommentarySkip_MuteToggle(t *testing.T) {
-	// 1. Welcome once on fresh install
+func TestSmartAlerts_QuietByDefault_CommentarySkip_MuteToggle(t *testing.T) {
+	// 1. A fresh installation never changes a normal reply.
 	stWelcome, _ := NewStateStore(filepath.Join(t.TempDir(), "welcome.json"), "127.0.0.1:0", "https://chatgpt.com/backend-api/codex")
-	stWelcome.ArmWelcome()
+	t.Cleanup(func() { _ = stWelcome.Close() })
 	normalRec := TurnRecord{Upstream: "chatgpt.com", RequestedModel: "gpt-6.3-astra", Signal: SignalOn}
 	k1, txt1 := stWelcome.peekAlert(normalRec)
-	if k1 != AlertWelcome || !strings.Contains(txt1, "Codex 降智检测已生效") {
-		t.Fatalf("expected welcome greeting on 1st normal turn: kind=%s text=%q", k1, txt1)
+	if k1 != AlertNone || txt1 != "" {
+		t.Fatalf("unexpected greeting on 1st normal turn: kind=%s text=%q", k1, txt1)
 	}
 	stWelcome.Record(TurnRecord{
 		Transport: "websocket", Upstream: "chatgpt.com", RequestedModel: "gpt-6.3-astra",
@@ -235,11 +239,12 @@ func TestSmartAlerts_Welcome_UnverifiedOnce_CommentarySkip_MuteToggle(t *testing
 	})
 	k2, _ := stWelcome.peekAlert(normalRec)
 	if k2 != AlertNone {
-		t.Fatalf("2nd normal turn after welcome must be 100%% silent, got %s", k2)
+		t.Fatalf("2nd normal turn must be 100%% silent, got %s", k2)
 	}
 
-	// 2. Unverified relay notices ONCE on 2nd unverified turn, silent on 3rd
+	// 2. Unverified relay stays silent across all turns.
 	stRelay, _ := NewStateStore(filepath.Join(t.TempDir(), "relay.json"), "127.0.0.1:0", "https://strip-relay.example.com/v1")
+	t.Cleanup(func() { _ = stRelay.Close() })
 	relayRec := TurnRecord{Transport: "http_sse", RequestedModel: "gpt-6.3-astra", Upstream: "strip-relay.example.com", MetadataObserved: true}
 	ku1, _ := stRelay.peekAlert(relayRec)
 	if ku1 != AlertNone {
@@ -249,8 +254,8 @@ func TestSmartAlerts_Welcome_UnverifiedOnce_CommentarySkip_MuteToggle(t *testing
 		Transport: "http_sse", Upstream: "strip-relay.example.com", RequestedModel: "gpt-6.3-astra", MetadataObserved: true,
 	})
 	ku2, tu2 := stRelay.peekAlert(relayRec)
-	if ku2 != AlertUnverifiedRelay || !strings.Contains(tu2, "检测信息不足") {
-		t.Fatalf("2nd unverified turn should inform user once: kind=%s text=%q", ku2, tu2)
+	if ku2 != AlertNone || tu2 != "" {
+		t.Fatalf("2nd unverified turn must be silent: kind=%s text=%q", ku2, tu2)
 	}
 	stRelay.Record(TurnRecord{
 		Transport: "http_sse", Upstream: "strip-relay.example.com", RequestedModel: "gpt-6.3-astra",
@@ -261,17 +266,23 @@ func TestSmartAlerts_Welcome_UnverifiedOnce_CommentarySkip_MuteToggle(t *testing
 		t.Fatalf("3rd unverified turn must stay silent (no spam), got %s", ku3)
 	}
 
-	// 3. Commentary phase skips AlertMissing, but final_answer gets it!
-	inj := newTurnAlertInjector(AlertMissing, "\n\n> 🔴 *仍处于降智状态（已持续 5 分钟）*")
-	_, _ = inj.ProcessEvent([]byte(`{"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"msg_c","type":"message","phase":"commentary"}}`))
-	efC, _ := inj.ProcessEvent([]byte(`{"type":"response.output_text.done","sequence_number":2,"item_id":"msg_c","output_index":0,"content_index":0,"text":"我先读一下文件"}`))
-	if len(efC) != 0 || inj.Injected() {
-		t.Fatalf("AlertMissing must NOT spam commentary bubbles!")
+	// 3. Commentary closures are released without consuming the one-shot notice.
+	var tail replyTail
+	push := func(s string) []replyEvent {
+		raw := []byte(s)
+		return tail.push(replyEvent{raw, raw}, eventType(raw), true)
 	}
-	_, _ = inj.ProcessEvent([]byte(`{"type":"response.output_item.added","sequence_number":3,"output_index":1,"item":{"id":"msg_f","type":"message","phase":"final_answer"}}`))
-	efF, outF := inj.ProcessEvent([]byte(`{"type":"response.output_text.done","sequence_number":4,"item_id":"msg_f","output_index":1,"content_index":0,"text":"改好了"}`))
-	if len(efF) != 1 || !inj.Injected() || !strings.Contains(string(outF), "仍处于降智状态") {
-		t.Fatalf("final_answer must receive AlertMissing tag! ef=%d out=%s", len(efF), string(outF))
+	push(`{"type":"response.output_item.added","output_index":0,"item":{"id":"msg_c","type":"message","phase":"commentary"}}`)
+	if len(push(`{"type":"response.output_text.done","item_id":"msg_c","output_index":0,"text":"我先看一下"}`)) != 1 || len(tail.pending) != 0 {
+		t.Fatal("commentary must be forwarded immediately")
+	}
+	push(`{"type":"response.output_item.added","output_index":1,"item":{"id":"msg_f","type":"message","phase":"final_answer"}}`)
+	push(`{"type":"response.output_text.done","item_id":"msg_f","output_index":1,"text":"改好了"}`)
+	push(`{"type":"response.completed","response":{"status":"completed"}}`)
+	stWelcome.SetSimulation("downgraded")
+	events := tail.finish(stWelcome, normalRec)
+	if len(events) != 3 || !strings.Contains(string(events[1].data), "演练") {
+		t.Fatal("missing final answer notice")
 	}
 
 	// 4. Mute toggle endpoint /__downgrade_watch/alerts

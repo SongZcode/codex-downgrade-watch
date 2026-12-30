@@ -43,6 +43,7 @@ func TestProxy_PassiveHTTPNormalAndMissing_ZeroExtraCalls(t *testing.T) {
 
 	statePath := filepath.Join(t.TempDir(), "state.json")
 	store, err := NewStateStore(statePath, "127.0.0.1:0", upstream.URL+"/v1")
+	t.Cleanup(func() { _ = store.Close() })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,6 +130,7 @@ func TestProxy_UnverifiedRelayDoesNotFalseFlagDowngrade(t *testing.T) {
 	defer upstream.Close()
 
 	store, _ := NewStateStore(filepath.Join(t.TempDir(), "s.json"), "127.0.0.1:0", upstream.URL+"/v1")
+	t.Cleanup(func() { _ = store.Close() })
 	proxy, _ := NewProxy(upstream.URL+"/v1", store)
 	front := httptest.NewServer(proxy)
 	defer front.Close()
@@ -183,6 +185,7 @@ func TestProxy_ZstdRequestBrotliResponseAndLargeSSEStream(t *testing.T) {
 	defer upstream.Close()
 
 	store, _ := NewStateStore(filepath.Join(t.TempDir(), "zstd_br.json"), "127.0.0.1:0", upstream.URL+"/api/v1")
+	t.Cleanup(func() { _ = store.Close() })
 	proxy, _ := NewProxy(upstream.URL+"/api/v1", store)
 	front := httptest.NewServer(proxy)
 	defer front.Close()
@@ -207,7 +210,7 @@ func TestProxy_ZstdRequestBrotliResponseAndLargeSSEStream(t *testing.T) {
 	if receivedReqBytes != zstdBody.Len() {
 		t.Fatalf("upstream zstd body size mismatch: got %d want %d", receivedReqBytes, zstdBody.Len())
 	}
-	if len(gotBody) != brCompressed.Len() {
+	if !bytes.Equal(gotBody, brCompressed.Bytes()) || resp.Header.Get("Content-Encoding") != "br" {
 		t.Fatalf("transparent brotli response body size mismatch: got %d want %d", len(gotBody), brCompressed.Len())
 	}
 
@@ -234,6 +237,7 @@ func TestProxy_HTTP200SSEFailedSkipped(t *testing.T) {
 	defer upstream.Close()
 
 	store, _ := NewStateStore(filepath.Join(t.TempDir(), "fail.json"), "127.0.0.1:0", upstream.URL+"/v1")
+	t.Cleanup(func() { _ = store.Close() })
 	proxy, _ := NewProxy(upstream.URL+"/v1", store)
 	front := httptest.NewServer(proxy)
 	defer front.Close()
@@ -271,6 +275,7 @@ func TestPeekRequestModel_DoesNotTruncateLargeBody(t *testing.T) {
 
 func TestProxy_ControlPlaneSecurityGuards(t *testing.T) {
 	store, _ := NewStateStore(filepath.Join(t.TempDir(), "sec.json"), "127.0.0.1:18765", "https://chatgpt.com/backend-api/codex")
+	t.Cleanup(func() { _ = store.Close() })
 	proxy, _ := NewProxy("https://chatgpt.com/backend-api/codex", store)
 
 	// 1. DNS Rebinding host rejected
@@ -335,6 +340,7 @@ func TestProxy_PassiveWebSocketObservationAndCancellationReset(t *testing.T) {
 
 	statePath := filepath.Join(t.TempDir(), "ws_state.json")
 	store, _ := NewStateStore(statePath, "127.0.0.1:0", upstream.URL+"/backend-api/codex")
+	t.Cleanup(func() { _ = store.Close() })
 	proxy, _ := NewProxy(upstream.URL+"/backend-api/codex", store)
 	front := httptest.NewServer(proxy)
 	defer front.Close()
@@ -386,6 +392,7 @@ func TestProxy_WebSocketNon101ForwardsExactUpstreamBody(t *testing.T) {
 	defer upstream.Close()
 
 	store, _ := NewStateStore(filepath.Join(t.TempDir(), "ws426.json"), "127.0.0.1:0", upstream.URL+"/v1")
+	t.Cleanup(func() { _ = store.Close() })
 	proxy, _ := NewProxy(upstream.URL+"/v1", store)
 	front := httptest.NewServer(proxy)
 	defer front.Close()
@@ -423,6 +430,7 @@ func TestProxy_WebSocketUnverifiedRelayWithoutMetadata(t *testing.T) {
 	defer upstream.Close()
 
 	store, _ := NewStateStore(filepath.Join(t.TempDir(), "ws_unverified.json"), "127.0.0.1:0", upstream.URL+"/v1")
+	t.Cleanup(func() { _ = store.Close() })
 	proxy, _ := NewProxy(upstream.URL+"/v1", store)
 	front := httptest.NewServer(proxy)
 	defer front.Close()
@@ -447,6 +455,7 @@ func TestStateStore_TTL_NoPoolInference_Stale_AndAPIKeyEndpoint(t *testing.T) {
 	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 	now := t0
 	store, _ := NewStateStore(filepath.Join(t.TempDir(), "ttl.json"), "127.0.0.1:18765", "https://chatgpt.com/backend-api/codex")
+	t.Cleanup(func() { _ = store.Close() })
 	store.nowFn = func() time.Time { return now }
 
 	// Miss #1 at t0
@@ -501,6 +510,7 @@ func TestStateStore_TTL_NoPoolInference_Stale_AndAPIKeyEndpoint(t *testing.T) {
 
 	// Verify api.openai.com returns VerdictUnsupportedEndpoint
 	apiStore, _ := NewStateStore(filepath.Join(t.TempDir(), "apikey.json"), "127.0.0.1:18765", "https://api.openai.com/v1")
+	t.Cleanup(func() { _ = apiStore.Close() })
 	apiStore.Record(TurnRecord{
 		Transport:        "http_sse",
 		Upstream:         "api.openai.com",
@@ -516,6 +526,7 @@ func TestStateStore_RetestDoesNotExtrapolateAcrossDays(t *testing.T) {
 	day1 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 	now := day1
 	store, _ := NewStateStore(filepath.Join(t.TempDir(), "recovery.json"), "127.0.0.1:18765", "https://chatgpt.com/backend-api/codex")
+	t.Cleanup(func() { _ = store.Close() })
 	store.nowFn = func() time.Time { return now }
 
 	// Day 1: 2 misses -> start a missing-signal interval

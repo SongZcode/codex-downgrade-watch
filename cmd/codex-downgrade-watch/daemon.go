@@ -9,8 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"codex-downgrade-watch/internal/observer"
 )
 
 func daemonPIDPath(codexHome string) string {
@@ -83,8 +81,7 @@ func startDaemon(codexHome string) error {
 	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
 		if h, ok := readProxyHealth(cfg.ListenAddr); ok && strings.TrimRight(h.Upstream, "/") == strings.TrimRight(cfg.UpstreamURL, "/") && h.PID == pid {
-			fmt.Printf("后台常驻代理已启动 (PID %d): http://%s -> %s\n", pid, cfg.ListenAddr, cfg.UpstreamURL)
-			fmt.Printf("状态面板: http://%s%sstatus\n", cfg.ListenAddr, observer.ControlPrefix)
+			fmt.Println("后台检测已启动。")
 			return nil
 		}
 		time.Sleep(150 * time.Millisecond)

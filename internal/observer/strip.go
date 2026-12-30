@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
+
+	"github.com/tidwall/gjson"
 )
 
 // Exact prefixes of inline alert footers injected by codex-downgrade-watch.
@@ -11,6 +13,7 @@ import (
 // requests upstream so injected alerts consume 0 follow-up context tokens and
 // models never echo or hallucinate alert banners.
 var alertBlockPrefixes = []string{
+	"\n\n> ⚠️ *仍疑似降智，已持续 ",
 	"\n\n> ⚠️ **【信号提醒】** ",
 	"\n\n> ⚠️ **【信号提醒·演练】** ",
 	"\n\n> 🟢 **【信号恢复】** ",
@@ -19,6 +22,7 @@ var alertBlockPrefixes = []string{
 	"\n\n> ℹ️ **【检测信息不足】** ",
 	"\n\n---\n> 🚨 **【降智警报",
 	"\n\n> 🔴 *仍处于降智状态（已持续 ",
+	"\n\n> ⚠️ *仍未观察到安全缓冲（已持续 ",
 	"\n\n---\n> 🔴 **【仍未恢复",
 	"\n\n---\n> 🎉 **【已恢复正常",
 	"\n\n> 🛡️ *Codex 降智检测已生效",
@@ -26,26 +30,19 @@ var alertBlockPrefixes = []string{
 	"\n\n> ⚠️ *刚才这轮疑似命中了中转池里的降智号",
 }
 
-// Fast-path ASCII/UTF-8 byte needles to avoid JSON parsing on 99.9% of requests
-// that contain no injected alerts.
-var alertByteNeedles = [][]byte{
-	[]byte("【信号提醒"), []byte("【信号恢复"), []byte("【模型名称不一致】"), []byte("【检测信息不足】"),
-	[]byte("【降智警报"),
-	[]byte("仍处于降智状态（已持续 "),
-	[]byte("【仍未恢复"),
-	[]byte("【已恢复正常"),
-	[]byte("Codex 降智检测已生效"),
-	[]byte("【降智检测提示】"),
-	[]byte("刚才这轮疑似命中了中转池里的降智号"),
-}
-
+// Every supported footer has a quoted line. Go's encoder escapes '>' and
+// some clients escape all Unicode, so look for both spellings.
 func mayContainInjectedAlert(raw []byte) bool {
-	for _, needle := range alertByteNeedles {
-		if bytes.Contains(raw, needle) {
-			return true
-		}
+	if bytes.IndexByte(raw, '\\') < 0 {
+		return false
 	}
-	return false
+	if bytes.Contains(raw, []byte("u003")) {
+		return true
+	}
+	if bytes.IndexByte(raw, '>') < 0 {
+		return false
+	}
+	return bytes.Contains(raw, []byte(`\n\n>`)) || bytes.Contains(raw, []byte(`---\n>`)) || bytes.Contains(raw, []byte("u000"))
 }
 
 // StripInjectedAlertSuffix removes any trailing codex-downgrade-watch inline
@@ -58,6 +55,17 @@ func StripInjectedAlertSuffix(text string) (string, bool) {
 	cur := text
 	for {
 		trimmed := false
+		for _, footer := range []string{missingFooter, mismatchFooter, recoveredFooter, simMissingFooter, simStillFooter, simRecoveredFooter} {
+			if before, ok := strings.CutSuffix(cur, footer); ok {
+				cur = before
+				changed = true
+				trimmed = true
+				break
+			}
+		}
+		if trimmed {
+			continue
+		}
 		for _, prefix := range alertBlockPrefixes {
 			idx := strings.LastIndex(cur, prefix)
 			if idx < 0 {
@@ -87,73 +95,89 @@ func StripAlertsFromRequestJSON(raw []byte) ([]byte, bool) {
 	if len(raw) == 0 || !mayContainInjectedAlert(raw) {
 		return raw, false
 	}
-	var doc map[string]any
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(&doc); err != nil || !json.Valid(raw) {
-		return raw, false
-	}
-	modified := false
-	if input, ok := doc["input"].([]any); ok {
-		if stripAlertsFromItems(input) {
-			modified = true
+	var out []byte
+	cursor := 0
+	replace := func(quoted []byte, start int) {
+		if len(quoted) == 0 || quoted[0] != '"' || !mayContainInjectedAlert(quoted) {
+			return
 		}
-	}
-	if msgs, ok := doc["messages"].([]any); ok {
-		if stripAlertsFromItems(msgs) {
-			modified = true
+		var text string
+		if json.Unmarshal(quoted, &text) != nil {
+			return
 		}
-	}
-	if !modified {
-		return raw, false
-	}
-	out, err := json.Marshal(doc)
-	if err != nil {
-		return raw, false
-	}
-	return out, true
-}
-
-func stripAlertsFromItems(items []any) bool {
-	modified := false
-	for _, elem := range items {
-		obj, ok := elem.(map[string]any)
-		if !ok {
-			continue
+		plain, changed := StripInjectedAlertSuffix(text)
+		if !changed {
+			return
 		}
-		role, _ := obj["role"].(string)
-		// Only scrub assistant messages (never alter a user's own message if they
-		// manually pasted an alert banner to ask about it!).
-		if role != "" && !strings.EqualFold(role, "assistant") {
-			continue
+		encoded, err := json.Marshal(plain)
+		if err != nil {
+			return
 		}
-		if s, ok := obj["content"].(string); ok {
-			if cleaned, ch := StripInjectedAlertSuffix(s); ch {
-				obj["content"] = cleaned
-				modified = true
+		if out == nil {
+			out = make([]byte, 0, len(raw))
+		}
+		out = append(out, raw[cursor:start]...)
+		out = append(out, encoded...)
+		cursor = start + len(quoted)
+	}
+	jsonChildren(raw, func(key string, items []byte, offset int) {
+		if (key != "input" && key != "messages") || items[0] != '[' {
+			return
+		}
+		jsonChildren(items, func(_ string, item []byte, idx int) {
+			if item[0] != '{' || !mayContainInjectedAlert(item) {
+				return
 			}
-			continue
-		}
-		parts, ok := obj["content"].([]any)
-		if !ok {
-			continue
-		}
-		for _, p := range parts {
-			pm, ok := p.(map[string]any)
-			if !ok {
-				continue
-			}
-			pt, _ := pm["type"].(string)
-			if role == "" && pt != "output_text" {
-				continue
-			}
-			if txt, ok := pm["text"].(string); ok {
-				if cleaned, ch := StripInjectedAlertSuffix(txt); ch {
-					pm["text"] = cleaned
-					modified = true
+			var content []byte
+			var pos int
+			var assistant, hasRole, ambiguous bool
+			jsonChildren(item, func(k string, v []byte, i int) {
+				switch k {
+				case "role":
+					ambiguous = ambiguous || hasRole
+					hasRole = true
+					assistant = strings.EqualFold(requestString(v), "assistant")
+				case "content":
+					ambiguous = ambiguous || content != nil
+					content = v
+					pos = offset + idx + i
 				}
+			})
+			if ambiguous || (hasRole && !assistant) || len(content) == 0 {
+				return
 			}
-		}
+			if content[0] == '"' && assistant {
+				replace(content, pos)
+				return
+			}
+			if content[0] != '[' {
+				return
+			}
+			jsonChildren(content, func(_ string, part []byte, partAt int) {
+				if part[0] != '{' || !mayContainInjectedAlert(part) {
+					return
+				}
+				var value []byte
+				var at int
+				var typ string
+				jsonChildren(part, func(k string, v []byte, i int) {
+					switch k {
+					case "type":
+						typ = requestString(v)
+					case "text":
+						value = v
+						at = pos + partAt + i
+					}
+				})
+				if typ == "output_text" || (assistant && (typ == "text" || typ == "")) {
+					replace(value, at)
+				}
+			})
+		})
+	})
+	// Preserve formatting, numeric lexemes and escaping outside edited fields.
+	if out == nil || !gjson.ValidBytes(raw) {
+		return raw, false
 	}
-	return modified
+	return append(out, raw[cursor:]...), true
 }

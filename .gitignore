@@ -2,4 +2,5 @@ dist/
 *.exe
 *.tmp
 state.json
+state.json.turns
 config.json

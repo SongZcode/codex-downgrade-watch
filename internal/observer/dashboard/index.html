@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Codex 降智检测</title>
+  <link rel="icon" href="./icon.svg">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+<main>
+  <header>
+    <img src="./icon.svg" width="24" height="24" alt="">Codex 降智检测
+    <button id="bell" disabled aria-label="对话提醒" aria-pressed="true">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M9.5 19.5a2.7 2.7 0 0 0 5 0M4 16.5c1.6-2 2-3.4 2-7.3a6 6 0 0 1 12 0c0 3.9.4 5.3 2 7.3Z"/>
+        <path class="slash" d="M3 3l18 18"/>
+      </svg>
+    </button>
+  </header>
+  <section id="result" data-state="waiting" role="status" aria-live="polite" aria-atomic="true">
+    <div class="mark" aria-hidden="true">
+      <svg viewBox="0 0 40 40">
+        <path class="check" d="M9 20.5 16.6 28 31 12.5"/>
+        <path class="warn" d="M20 9v13m0 8v.1"/>
+        <path class="question" d="M13 14a7 7 0 1 1 10.9 5.7c-2.3 1.5-3.9 2.4-3.9 5m0 6v.1"/>
+        <path class="dots" d="M10 20h.1M20 20h.1M30 20h.1"/>
+      </svg>
+    </div>
+    <h1 id="title">暂时无法判断</h1>
+    <p id="sub"><noscript>请启用 JavaScript 查看结果</noscript></p>
+  </section>
+  <div id="feedback" role="status"></div>
+</main>
+</body>
+</html>

@@ -1,7 +1,7 @@
 {
   "name": "codex-downgrade-watch",
-  "version": "1.6.1",
-  "description": "被动观察 Codex 的安全缓冲字段和模型名称，不发送额外测试请求。",
+  "version": "1.7.0",
+  "description": "疑似降智时在 Codex 回复末尾提醒一次，正常时不打扰。",
   "author": {
     "name": "SongZcode",
     "url": "https://github.com/SongZcode"
@@ -22,15 +22,15 @@
     "logo": "./assets/logo.svg",
     "logoDark": "./assets/logo.svg",
     "displayName": "Codex 降智检测",
-    "shortDescription": "连续缺少安全缓冲字段或模型名称不一致时提醒",
-    "longDescription": "仅观察现有对话的响应元数据。连续缺少安全缓冲字段或模型名称不一致时提醒，可在本地看板静音。单个字段无法证明实际模型身份。",
+    "shortDescription": "异常时在对话末尾提醒一次，正常时保持安静",
+    "longDescription": "照常使用 Codex 即可。疑似降智时会在对话中提醒一次，无需打开窗口，也不会自动发送测试题。",
     "developerName": "SongZcode",
     "category": "Developer Tools",
     "capabilities": [
       "Read"
     ],
     "websiteURL": "https://github.com/SongZcode/codex-downgrade-watch",
-    "brandColor": "#059669",
+    "brandColor": "#087c68",
     "screenshots": []
   }
 }

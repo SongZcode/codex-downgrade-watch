@@ -303,6 +303,21 @@ func detectProviderBaseURL(tomlText, provider string) string {
 	return ""
 }
 
+func removeProviderBaseURL(tomlText, provider string) string {
+	lines := normalizeLines(tomlText)
+	inTarget := false
+	for i, line := range lines {
+		if segs, arr, tbl := parseTOMLTableHeader(line); tbl {
+			inTarget = !arr && isProviderSection(segs, provider)
+		} else if inTarget {
+			if k, _, ok := parseTOMLKV(line); ok && k == "base_url" {
+				return strings.Join(append(lines[:i], lines[i+1:]...), "\n")
+			}
+		}
+	}
+	return tomlText
+}
+
 func rewriteProviderBaseURL(tomlText, provider, newURL string) string {
 	lines := normalizeLines(tomlText)
 	inTarget := false

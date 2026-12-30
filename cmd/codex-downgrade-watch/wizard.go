@@ -6,7 +6,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"codex-downgrade-watch/internal/observer"
 )
+
+func displayUpstream(raw string) string {
+	if u, err := observer.ParseUpstream(raw, ""); err == nil {
+		return u.Host
+	}
+	return "地址格式需要检查"
+}
 
 // runInteractiveWizard provides a friendly double-click onboarding experience
 // so non-CLI users (especially Windows users who double-click the downloaded
@@ -18,34 +27,31 @@ func runInteractiveWizard() error {
 	rawToml := string(rawBytes)
 
 	activeProvider := detectTopLevelString(rawToml, "model_provider")
-	detectedUpstream := "官方 ChatGPT OAuth（chatgpt.com）"
+	detectedUpstream := "ChatGPT"
 	if activeProvider != "" && !strings.EqualFold(activeProvider, "openai") {
 		if base := detectProviderBaseURL(rawToml, activeProvider); base != "" {
-			detectedUpstream = fmt.Sprintf("自定义中转 [%s] (%s)", activeProvider, base)
+			detectedUpstream = fmt.Sprintf("%s（%s）", activeProvider, displayUpstream(base))
 		} else {
-			detectedUpstream = fmt.Sprintf("自定义中转 [%s]", activeProvider)
+			detectedUpstream = activeProvider
 		}
 	} else if top := detectTopLevelString(rawToml, "openai_base_url"); top != "" && !isLocalhostURL(top) {
-		detectedUpstream = top
+		detectedUpstream = displayUpstream(top)
 	}
 
 	if cfg := loadWatchConfig(home); cfg.ProviderName != "" {
 		if cur := localProxyURLForUpstream(cfg.ListenAddr, cfg.UpstreamURL); detectProviderBaseURL(rawToml, activeProvider) == cur || detectTopLevelString(rawToml, "openai_base_url") == cur {
-			detectedUpstream = cfg.UpstreamURL
+			detectedUpstream = displayUpstream(cfg.UpstreamURL)
 		}
-		fmt.Printf("检测到已有安装。请先退出 Codex，再选择安装以更新插件。\n")
+		fmt.Printf("已安装旧版。请先退出 Codex，再按回车升级。\n")
 	}
-	fmt.Printf("==================================================\n")
-	fmt.Printf("  Codex 降智检测 v%s — 一键安装向导\n", appVersion)
-	fmt.Printf("==================================================\n\n")
-	fmt.Printf("  纯代码本地旁路监听，0 额外 Token 开销，绝不触碰 auth.json。\n")
-	fmt.Printf("  观察安全缓冲和模型名称变化，不凭缺少字段认定模型切换。\n\n")
-	fmt.Printf("  检测到的 Codex 目录: %s\n", home)
-	fmt.Printf("  检测到的当前上游:   %s\n\n", detectedUpstream)
-	fmt.Printf("请选择安装或升级方式（直接按回车默认选 1）:\n")
-	fmt.Printf("  [1] 一键安装并启动（推荐：随 Codex 插件运行，不写开机注册表）\n")
-	fmt.Printf("  [2] 一键安装 + 注册开机后台静默自启（无黑框常驻）\n")
-	fmt.Printf("  [3] 暂不安装，直接退出\n\n")
+	fmt.Printf("\n  Codex 降智检测 v%s\n\n", appVersion)
+	fmt.Printf("  照常使用 Codex 即可，不会额外发送测试题。\n")
+	fmt.Printf("  检测到异常时在回复末尾提醒一次，正常时不打扰。\n\n")
+	fmt.Printf("  当前连接  %s\n\n", detectedUpstream)
+	fmt.Printf("按回车安装或升级，或输入其他选项\n")
+	fmt.Printf("  [1] 随 Codex 启动（推荐）\n")
+	fmt.Printf("  [2] 开机时自动启动\n")
+	fmt.Printf("  [3] 退出\n\n")
 	fmt.Printf("请输入选项 [1/2/3]: ")
 
 	reader := bufio.NewReader(os.Stdin)
@@ -79,9 +85,7 @@ func runInteractiveWizard() error {
 	}
 
 	fmt.Println()
-	fmt.Println("正在打开状态看板窗口...")
-	_ = runUI([]string{"--codex-home", home})
-	fmt.Println("\n✅ 全部就绪！重启 Codex 后可在看板查看新对话的信号。")
+	fmt.Println("下次双击此程序即可查看检测结果。")
 	pauseIfStandaloneConsole()
 	return nil
 }

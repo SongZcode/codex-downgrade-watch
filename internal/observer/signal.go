@@ -1,9 +1,8 @@
 package observer
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,31 +23,6 @@ const (
 type requestInfo struct {
 	model, turnKey, effort string
 	warmup, structured     bool
-}
-
-func inspectRequest(data []byte, headerMeta string) requestInfo {
-	info := requestInfo{model: strings.TrimSpace(gjson.GetBytes(data, "model").String())}
-	// Only retain known protocol values, never arbitrary client metadata.
-	switch effort := gjson.GetBytes(data, "reasoning.effort").String(); effort {
-	case "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "disabled":
-		info.effort = effort
-	}
-	if g := gjson.GetBytes(data, "generate"); g.Type == gjson.False {
-		info.warmup = true
-	}
-	for _, key := range []string{"text.format.type", "response_format.type", "response_format"} {
-		v := gjson.GetBytes(data, key)
-		if v.Type == gjson.String && v.String() != "" && v.String() != "text" {
-			info.structured = true
-		}
-	}
-	meta := gjson.GetBytes(data, "client_metadata")
-	id := firstNonEmpty(meta.Get("turn_id").String(), gjson.Get(meta.Get("x-codex-turn-metadata").String(), "turn_id").String(), gjson.Get(headerMeta, "turn_id").String())
-	if id != "" {
-		digest := sha256.Sum256([]byte("cdw-turn:" + id))
-		info.turnKey = hex.EncodeToString(digest[:10])
-	}
-	return info
 }
 
 func (r *TurnRecord) absorbValue(key, v string) {
@@ -87,12 +61,14 @@ func (r *TurnRecord) absorbValue(key, v string) {
 }
 
 func (r *TurnRecord) absorbHTTP(h http.Header) {
-	r.MetadataObserved = true
+	// Ordinary HTTP headers alone carry no comparable per-turn evidence,
+	// including on the direct ChatGPT route.
 	for k, vals := range h {
 		for _, v := range vals {
 			r.absorbValue(k, v)
 		}
 	}
+	r.MetadataObserved = r.MetadataObserved || r.TurnStateObserved || r.SignalValues > 0 || r.FasterModel != ""
 }
 
 // Unrelated WebSocket events must never erase a value from earlier in the same response.
@@ -112,8 +88,7 @@ func (r *TurnRecord) absorbHeaders(h gjson.Result) {
 	})
 }
 
-func (r *TurnRecord) absorbEvent(data []byte) {
-	typ := gjson.GetBytes(data, "type").String()
+func (r *TurnRecord) absorbEvent(data []byte, typ string) {
 	switch typ {
 	case "codex.response.metadata", "response.metadata":
 		r.MetadataFrames++
@@ -144,8 +119,51 @@ func (r *TurnRecord) absorbEvent(data []byte) {
 	}
 }
 
-func (r TurnRecord) scope() string {
-	return normalizeHost(r.Upstream) + "|" + r.Transport + "|" + strings.ToLower(firstNonEmpty(r.RequestedModel, r.ResponseModel))
+// Read only an explicit GPT release number. Unknown aliases, provider
+// prefixes and changes such as "-sol" vs "-astra" are not evidence of a
+// downgrade. Exact names remain visible in the diagnostic view.
+func releaseNumber(name string) (major, minor int, ok bool) {
+	name = strings.ToLower(strings.TrimSpace(name))
+	base, ok := strings.CutPrefix(name, "gpt-")
+	if !ok || len(base) > 96 {
+		return 0, 0, false
+	}
+	version, _, _ := strings.Cut(base, "-")
+	first, second, hasMinor := strings.Cut(version, ".")
+	a, err := strconv.ParseUint(first, 10, 16)
+	if err != nil || a == 0 {
+		return 0, 0, false
+	}
+	if !hasMinor {
+		return int(a), -1, true
+	}
+	b, err := strconv.ParseUint(second, 10, 16)
+	if err != nil {
+		return 0, 0, false
+	}
+	return int(a), int(b), true
+}
+
+func (r TurnRecord) lowerReportedModel() bool {
+	reported := firstNonEmpty(r.ServerModel, r.ResponseModel)
+	wanted, wm, ok := releaseNumber(r.RequestedModel)
+	got, gm, known := releaseNumber(reported)
+	if !ok || !known {
+		return false
+	}
+	if got != wanted {
+		return got < wanted
+	}
+	if gm >= 0 && wm >= 0 && gm != wm {
+		return gm < wm
+	}
+	for _, part := range strings.Split(strings.ToLower(reported), "-") {
+		switch part {
+		case "mini", "nano", "lite", "luna", "micro", "tiny", "small":
+			return true
+		}
+	}
+	return false
 }
 
 func (r TurnRecord) modelMismatch() bool {

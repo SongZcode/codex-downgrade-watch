@@ -42,8 +42,19 @@ func inspectAndSanitizeRequest(r *http.Request, maxPeek int64) (info requestInfo
 	if maxPeek <= 0 {
 		maxPeek = maxModelPeekBytes
 	}
-	// Read up to maxPeek+1 bytes to detect whether the request exceeded maxPeek.
-	peeked, readErr := io.ReadAll(io.LimitReader(r.Body, maxPeek+1))
+	// Skip peeking oversized requests. A positive server ContentLength is an
+	// exact framing boundary. Reject truncated bodies instead of parsing them.
+	if r.ContentLength > maxPeek {
+		return requestInfo{structured: true}, r.Body, r.ContentLength, false, nil
+	}
+	var peeked []byte
+	var readErr error
+	if n := r.ContentLength; n > 0 && n <= 8<<20 {
+		peeked = make([]byte, n)
+		_, readErr = io.ReadFull(r.Body, peeked)
+	} else {
+		peeked, readErr = io.ReadAll(io.LimitReader(r.Body, maxPeek+1))
+	}
 	if readErr != nil {
 		return requestInfo{structured: true}, nil, 0, false, readErr
 	}
@@ -59,7 +70,18 @@ func inspectAndSanitizeRequest(r *http.Request, maxPeek int64) (info requestInfo
 
 	rawForParse := peeked
 	ce := strings.TrimSpace(r.Header.Get("Content-Encoding"))
-	if ce != "" && !strings.EqualFold(ce, "identity") {
+	if !exceeded && strings.EqualFold(ce, "zstd") {
+		// The original compressed bytes continue upstream. Only a changed
+		// assistant history needs a distinct outgoing buffer.
+		z := requestDecoders.Get().(*requestDecoder)
+		defer z.release()
+		data, err := z.decoder.DecodeAll(peeked, z.scratch[:0])
+		if err != nil {
+			return requestInfo{structured: true}, bodyReader, contentLen, false, nil
+		}
+		z.scratch = data
+		rawForParse = data
+	} else if ce != "" && !strings.EqualFold(ce, "identity") {
 		if !exceeded {
 			if dec, ok := decompressPayload(peeked, ce, maxDecompressPeek); ok {
 				rawForParse = dec
@@ -84,6 +106,29 @@ func inspectAndSanitizeRequest(r *http.Request, maxPeek int64) (info requestInfo
 	return info, bodyReader, contentLen, false, nil
 }
 
+type requestDecoder struct {
+	decoder *zstd.Decoder
+	scratch []byte
+}
+
+var requestDecoders = sync.Pool{New: func() any {
+	decoder, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxDecompressPeek), zstd.WithDecoderMaxWindow(maxDecompressPeek))
+	if err != nil {
+		panic(err)
+	} // constant, validated decoder options
+	return &requestDecoder{decoder: decoder}
+}}
+
+func (z *requestDecoder) release() {
+	if cap(z.scratch) > 2<<20 {
+		// Avoid retaining large conversations or decompression windows.
+		z.decoder.Close()
+		return
+	}
+	clear(z.scratch)
+	requestDecoders.Put(z)
+}
+
 // decompressPayload decodes gzip, zstd, br, or deflate payloads safely up to maxBytes.
 func decompressPayload(raw []byte, contentEncoding string, maxBytes int64) ([]byte, bool) {
 	if len(raw) == 0 {
@@ -91,6 +136,9 @@ func decompressPayload(raw []byte, contentEncoding string, maxBytes int64) ([]by
 	}
 	// Handle potential chained encodings right-to-left (outermost first).
 	parts := strings.Split(contentEncoding, ",")
+	if len(parts) > 4 {
+		return nil, false
+	}
 	cur := raw
 	for i := len(parts) - 1; i >= 0; i-- {
 		enc := strings.ToLower(strings.TrimSpace(parts[i]))
@@ -109,7 +157,7 @@ func decompressPayload(raw []byte, contentEncoding string, maxBytes int64) ([]by
 			}
 		case "zstd":
 			var zr *zstd.Decoder
-			zr, err = zstd.NewReader(bytes.NewReader(cur))
+			zr, err = zstd.NewReader(bytes.NewReader(cur), zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(uint64(maxDecompressPeek)), zstd.WithDecoderMaxWindow(uint64(maxDecompressPeek)))
 			if err == nil {
 				out, err = io.ReadAll(io.LimitReader(zr, maxBytes+1))
 				zr.Close()
@@ -151,143 +199,51 @@ type sseMetadataResult struct {
 	Failed          bool
 }
 
-// sseLineSniffer incrementally scans an arbitrarily large SSE stream (or JSON
-// response) in O(single line) memory so >2MB responses never lose trailing
-// response.completed usage or response.failed error events.
+// One reader owns this sniffer. For compressed responses Finish joins the
+// decoder goroutine before accessing the result.
 type sseLineSniffer struct {
-	mu            sync.Mutex
-	res           sseMetadataResult
-	lineBuf       bytes.Buffer
-	lineOverflow  bool
-	jsonFallback  bytes.Buffer
-	checkedPrefix bool
-	onTerminal    func(sseMetadataResult)
-	onRejection   func(TurnRecord, []byte)
+	res                    sseMetadataResult
+	framer                 sseFramer
+	jsonFallback           bytes.Buffer
+	jsonOnly, jsonOverflow bool
+	onTerminal             func(sseMetadataResult)
+	onRejection            func(TurnRecord, []byte)
 }
 
 func (s *sseLineSniffer) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if !s.checkedPrefix && len(p) > 0 {
-		s.checkedPrefix = true
-		if bytes.HasPrefix(bytes.TrimSpace(p), []byte("event:")) || bytes.HasPrefix(bytes.TrimSpace(p), []byte("data:")) {
-			s.res.LooksLikeSSE = true
-		}
-	}
-	if s.jsonFallback.Len() < maxJSONFallbackBytes {
-		rem := maxJSONFallbackBytes - s.jsonFallback.Len()
-		if len(p) <= rem {
-			s.jsonFallback.Write(p)
+	if !s.res.LooksLikeSSE && !s.jsonOverflow {
+		if s.jsonFallback.Len()+len(p) > maxJSONFallbackBytes {
+			s.jsonOverflow = true
+			s.jsonFallback = bytes.Buffer{}
 		} else {
-			s.jsonFallback.Write(p[:rem])
+			s.jsonFallback.Write(p)
+			if !s.jsonOnly {
+				raw := bytes.TrimSpace(s.jsonFallback.Bytes())
+				s.jsonOnly = len(raw) > 0 && raw[0] == '{'
+			}
 		}
 	}
-
-	remaining := p
-	for len(remaining) > 0 {
-		nl := bytes.IndexByte(remaining, '\n')
-		if nl == -1 {
-			s.appendLineChunk(remaining)
-			break
+	if !s.jsonOnly && !s.res.TerminalSeen {
+		_ = s.framer.feed(p, func(block []byte, whole, deltas bool) error {
+			if !whole {
+				s.res.Failed = true
+				return nil
+			}
+			if deltas {
+				s.res.LooksLikeSSE = true
+				return nil
+			}
+			s.parseBlock(block)
+			return nil
+		})
+		if s.res.LooksLikeSSE {
+			s.jsonFallback = bytes.Buffer{}
 		}
-		s.appendLineChunk(remaining[:nl])
-		s.flushLine()
-		remaining = remaining[nl+1:]
 	}
 	return len(p), nil
 }
 
-func (s *sseLineSniffer) appendLineChunk(chunk []byte) {
-	if s.lineOverflow {
-		return
-	}
-	if s.lineBuf.Len()+len(chunk) > maxSSELineBytes {
-		s.lineOverflow = true
-		s.lineBuf.Reset()
-		return
-	}
-	s.lineBuf.Write(chunk)
-}
-
-func (s *sseLineSniffer) flushLine() {
-	if s.lineOverflow {
-		s.lineOverflow = false
-		s.lineBuf.Reset()
-		return
-	}
-	line := strings.TrimSpace(s.lineBuf.String())
-	s.lineBuf.Reset()
-	if line == "" {
-		return
-	}
-	if strings.HasPrefix(line, "event:") {
-		ev := strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-		if strings.HasPrefix(ev, "response.") || ev == "error" {
-			s.res.LooksLikeSSE = true
-		}
-		if ev == "response.failed" || ev == "error" {
-			s.res.Failed = true
-		}
-		return
-	}
-	if !strings.HasPrefix(line, "data:") {
-		return
-	}
-	payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-	if payload == "" || payload == "[DONE]" {
-		return
-	}
-	et := strings.TrimSpace(gjson.Get(payload, "type").String())
-	if et != "" {
-		s.res.LooksLikeSSE = true
-	}
-	switch et {
-	case "response.metadata", "codex.response.metadata":
-		s.res.Record.absorbEvent([]byte(payload))
-	case "response.output_item.added", "response.output_item.done":
-		item := gjson.Get(payload, "item")
-		if isPendingToolCall(item) {
-			s.res.ToolStep = true
-		}
-	case "response.created":
-		s.res.Record.absorbEvent([]byte(payload))
-		if m := strings.TrimSpace(gjson.Get(payload, "response.model").String()); m != "" {
-			s.res.ResponseModel = m
-		}
-	case "response.incomplete", "response.cancelled", "response.canceled":
-		s.res.Failed = true
-	case "response.completed", "response.done":
-		s.res.Record.absorbEvent([]byte(payload))
-		s.res.TerminalSeen = true
-		resp := gjson.Get(payload, "response")
-		if !successfulStatus(resp.Get("status").String()) {
-			s.res.Failed = true
-		}
-		s.res.ToolStep = s.res.ToolStep || hasToolStep(resp)
-		if m := strings.TrimSpace(resp.Get("model").String()); m != "" {
-			s.res.ResponseModel = m
-		}
-		s.res.OutputTokens = int(resp.Get("usage.output_tokens").Int())
-		s.res.ReasoningTokens = int(resp.Get("usage.output_tokens_details.reasoning_tokens").Int())
-		if s.onTerminal != nil {
-			s.onTerminal(s.res)
-			s.onTerminal = nil
-		}
-	case "response.failed", "error":
-		s.res.Failed = true
-		if s.onRejection != nil {
-			s.onRejection(s.res.Record, []byte(payload))
-		}
-	}
-}
-
 func (s *sseLineSniffer) Finish() sseMetadataResult {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.lineBuf.Len() > 0 {
-		s.flushLine()
-	}
 	if !s.res.LooksLikeSSE && s.jsonFallback.Len() > 0 {
 		raw := s.jsonFallback.Bytes()
 		if gjson.ValidBytes(raw) {
@@ -315,20 +271,16 @@ func (s *sseLineSniffer) Finish() sseMetadataResult {
 }
 
 // responseStreamSniffer wraps sseLineSniffer with optional streaming
-// decompression (gzip / zstd / br / deflate) that never blocks proxy forwarding.
+// decompression. A pipe provides bounded backpressure without retaining the stream.
 type responseStreamSniffer struct {
-	sniffer  *sseLineSniffer
-	pw       *io.PipeWriter
-	done     chan struct{}
-	broken   atomic.Bool
-	encoding string
+	sniffer *sseLineSniffer
+	pw      *io.PipeWriter
+	done    chan struct{}
+	broken  atomic.Bool
 }
 
 func newResponseStreamSniffer(contentEncoding string, isSSE bool, rec TurnRecord, store *StateStore) *responseStreamSniffer {
 	enc := strings.ToLower(strings.TrimSpace(contentEncoding))
-	if idx := strings.LastIndex(enc, ","); idx >= 0 {
-		enc = strings.TrimSpace(enc[idx+1:])
-	}
 	sn := &sseLineSniffer{res: sseMetadataResult{Record: rec}}
 	// Clients can close right after response.completed without waiting for
 	// the trailing gzip checksum or the upstream to close the connection.
@@ -346,8 +298,7 @@ func newResponseStreamSniffer(contentEncoding string, isSSE bool, rec TurnRecord
 		sn.res.LooksLikeSSE = true
 	}
 	rs := &responseStreamSniffer{
-		sniffer:  sn,
-		encoding: enc,
+		sniffer: sn,
 	}
 	if enc == "" || enc == "identity" {
 		return rs
@@ -363,48 +314,11 @@ func newResponseStreamSniffer(contentEncoding string, isSSE bool, rec TurnRecord
 			_, _ = io.Copy(io.Discard, pr)
 			_ = pr.Close()
 		}()
-		var dec io.Reader
-		var closer func()
-		switch enc {
-		case "gzip", "x-gzip":
-			gz, err := gzip.NewReader(pr)
-			if err != nil {
-				return
-			}
-			dec = gz
-			closer = func() { _ = gz.Close() }
-		case "zstd":
-			zr, err := zstd.NewReader(pr)
-			if err != nil {
-				return
-			}
-			dec = zr
-			closer = func() { zr.Close() }
-		case "br":
-			dec = brotli.NewReader(pr)
-		case "deflate":
-			// Peek first 2 bytes to distinguish zlib vs raw deflate if needed,
-			// defaulting to zlib with raw deflate fallback via buffered read.
-			head := make([]byte, 2)
-			n, err := io.ReadFull(pr, head)
-			if n == 0 && err != nil {
-				return
-			}
-			combined := io.MultiReader(bytes.NewReader(head[:n]), pr)
-			if zr, zErr := zlib.NewReader(combined); zErr == nil {
-				dec = zr
-				closer = func() { _ = zr.Close() }
-			} else {
-				fr := flate.NewReader(io.MultiReader(bytes.NewReader(head[:n]), pr))
-				dec = fr
-				closer = func() { _ = fr.Close() }
-			}
-		default:
+		dec, closeFn, err := openDecompressedReader(pr, enc)
+		if err != nil {
 			return
 		}
-		if closer != nil {
-			defer closer()
-		}
+		defer closeFn()
 		_, _ = io.Copy(sn, dec)
 	}()
 	return rs

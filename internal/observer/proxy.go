@@ -1,17 +1,15 @@
 package observer
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
-	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -44,10 +42,42 @@ func ResolveProxyFunc() func(*http.Request) (*url.URL, error) {
 	return resolveProxyFunc()
 }
 
+// ParseUpstream validates before a URL can reach state, logs or the local
+// status API. An explicit local relay may use a different port from ours.
+func ParseUpstream(raw, listen string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+		u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, fmt.Errorf("上游必须是无凭据、查询参数和片段的 HTTP 或 HTTPS 地址")
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+		if u.Scheme == "http" {
+			port = "80"
+		}
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return nil, fmt.Errorf("上游端口无效")
+	}
+	if ip := net.ParseIP(u.Hostname()); ip != nil && ip.IsUnspecified() {
+		return nil, fmt.Errorf("上游地址不能是通配监听地址")
+	}
+	if listen != "" {
+		host, p, e := net.SplitHostPort(listen)
+		localPort, _ := strconv.ParseUint(p, 10, 16)
+		if e == nil && n == localPort && (isLoopbackHost(u.Hostname()) || strings.EqualFold(host, u.Hostname())) {
+			return nil, fmt.Errorf("上游不能指向插件自身的监听端口")
+		}
+	}
+	return u, nil
+}
+
 func NewProxy(upstreamRaw string, store *StateStore) (*Proxy, error) {
-	u, err := url.Parse(strings.TrimSpace(upstreamRaw))
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return nil, fmt.Errorf("invalid upstream URL %q", upstreamRaw)
+	u, err := ParseUpstream(upstreamRaw, "")
+	if err != nil {
+		return nil, err
 	}
 	u.Path = strings.TrimRight(u.Path, "/")
 	proxyFn := resolveProxyFunc()
@@ -60,6 +90,9 @@ func NewProxy(upstreamRaw string, store *StateStore) (*Proxy, error) {
 		DialContext:           baseDialer.DialContext,
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   16,
+		ReadBufferSize:        32 << 10,
+		WriteBufferSize:       16 << 10,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ExpectContinueTimeout: 2 * time.Second,
@@ -232,97 +265,6 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.handleHTTP(w, r)
 }
 
-func (p *Proxy) handleControl(w http.ResponseWriter, r *http.Request) {
-	// Guard against DNS Rebinding attacks from arbitrary web pages.
-	if !isLoopbackHost(r.Host) {
-		http.Error(w, "forbidden host", http.StatusForbidden)
-		return
-	}
-	sub := strings.TrimPrefix(r.URL.Path, ControlPrefix)
-	switch sub {
-	case "health":
-		snap := p.store.Snapshot()
-		writeJSON(w, http.StatusOK, map[string]any{
-			"ok":                     true,
-			"pid":                    os.Getpid(),
-			"app_version":            snap.AppVersion,
-			"upstream":               p.upstream.String(),
-			"overall_verdict":        snap.OverallVerdict,
-			"frontier_turns":         snap.FrontierTurns,
-			"inline_alerts_disabled": snap.InlineAlertsDisabled,
-			"active_account_label":   snap.ActiveAccountLabel,
-			"account_count":          snap.AccountCount,
-			"updated_at":             snap.UpdatedAt,
-		})
-	case "alerts":
-		if r.Method != http.MethodPost {
-			http.Error(w, "POST required", http.StatusMethodNotAllowed)
-			return
-		}
-		if !isAllowedLocalOrigin(r.Header.Get("Origin")) {
-			http.Error(w, "forbidden origin", http.StatusForbidden)
-			return
-		}
-		rawEnabled := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("enabled")))
-		enabled := rawEnabled == "true" || rawEnabled == "1" || rawEnabled == "on"
-		if rawEnabled == "" {
-			var body struct {
-				Enabled *bool `json:"enabled"`
-			}
-			if json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body) == nil && body.Enabled != nil {
-				enabled = *body.Enabled
-			}
-		}
-		snap := p.store.SetInlineAlertsEnabled(enabled)
-		writeJSON(w, http.StatusOK, snap)
-	case "retest":
-		if r.Method != http.MethodPost {
-			http.Error(w, "POST required", http.StatusMethodNotAllowed)
-			return
-		}
-		if !isAllowedLocalOrigin(r.Header.Get("Origin")) {
-			http.Error(w, "forbidden origin", http.StatusForbidden)
-			return
-		}
-		snap := p.store.StartRetest()
-		writeJSON(w, http.StatusOK, snap)
-	case "simulate":
-		if r.Method != http.MethodPost {
-			http.Error(w, "POST required", http.StatusMethodNotAllowed)
-			return
-		}
-		if !isAllowedLocalOrigin(r.Header.Get("Origin")) {
-			http.Error(w, "forbidden origin", http.StatusForbidden)
-			return
-		}
-		mode := r.URL.Query().Get("mode")
-		snap := p.store.SetSimulation(mode)
-		writeJSON(w, http.StatusOK, snap)
-	case "clear":
-		if r.Method != http.MethodPost {
-			http.Error(w, "POST required", http.StatusMethodNotAllowed)
-			return
-		}
-		if !isAllowedLocalOrigin(r.Header.Get("Origin")) {
-			http.Error(w, "forbidden origin", http.StatusForbidden)
-			return
-		}
-		snap := p.store.Clear()
-		writeJSON(w, http.StatusOK, snap)
-	case "status", "":
-		snap := p.store.Snapshot()
-		wantsHTML := strings.Contains(r.Header.Get("Accept"), "text/html") && r.URL.Query().Get("format") != "json"
-		if wantsHTML {
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = io.WriteString(w, renderStatusHTML(snap))
-			return
-		}
-		writeJSON(w, http.StatusOK, snap)
-	default:
-		http.NotFound(w, r)
-	}
-}
-
 func (p *Proxy) buildTargetURL(incoming *url.URL, forWS bool) *url.URL {
 	target := *p.upstream
 	if forWS {
@@ -349,19 +291,6 @@ func (p *Proxy) buildTargetURL(incoming *url.URL, forWS bool) *url.URL {
 func isResponsesTurnPath(path string) bool {
 	p := strings.TrimRight(strings.ToLower(strings.TrimSpace(path)), "/")
 	return strings.HasSuffix(p, "/responses")
-}
-
-type capturePrefix struct {
-	src io.Reader
-	buf *bytes.Buffer
-}
-
-func (c *capturePrefix) Read(b []byte) (int, error) {
-	n, err := c.src.Read(b)
-	if c.buf != nil {
-		c.buf.Write(b[:n])
-	}
-	return n, err
 }
 
 func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
@@ -412,55 +341,30 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		record.Transport = "http_sse"
 	}
 	ce := strings.TrimSpace(resp.Header.Get("Content-Encoding"))
-	// The ChatGPT OAuth endpoint also serves Responses SSE as text/plain.
-	// Check the payload prefix (ignoring leading UTF-8 BOM / whitespace) so a JSON body is never rewritten as SSE.
+	// OAuth may send SSE as text/plain, optionally compressed. Sniff only
+	// when injecting is possible; the passive decoder also recognises SSE.
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
-	if shouldSniff && !isSSE && (contentType == "" || strings.HasPrefix(contentType, "text/plain")) &&
-		(ce == "" || strings.EqualFold(ce, "identity")) {
-		buf := bufio.NewReader(resp.Body)
-		head, _ := buf.Peek(32)
-		trimmedHead := bytes.TrimLeft(head, "\xef\xbb\xbf \t\r\n")
-		if bytes.HasPrefix(trimmedHead, []byte("event:")) || bytes.HasPrefix(trimmedHead, []byte("data:")) || bytes.HasPrefix(trimmedHead, []byte(":")) {
-			isSSE = true
-			record.Transport = "http_sse"
-		}
-		resp.Body = io.NopCloser(buf)
-	}
-	inline := shouldSniff && !info.structured && isSSE
-	if inline && ce != "" && !strings.EqualFold(ce, "identity") {
-		// Preserve transparent upstream compression on already-confirmed healthy
-		// turns when no notice is pending, while still streaming-decompressing
-		// compressed SSE whenever headers have not confirmed SignalOn (so late
-		// SSE metadata/model_mismatch/missing-signal alerts are never missed).
-		if p.store.InlineAlertsDisabled() || strings.Contains(ce, ",") {
-			inline = false
-		} else if record.Signal == SignalOn {
-			k, _ := p.store.peekAlert(record)
-			inline = k != AlertNone
-		}
-	}
+	plain := contentType == "" || strings.HasPrefix(contentType, "text/plain")
+	canInline := shouldSniff && !info.structured && (isSSE || plain) && !p.store.InlineAlertsDisabled()
 	copyHTTPHeaders(w.Header(), resp.Header, hopByHopHTTPHeaders)
-	var httpAlertBody io.Reader
-	var httpAlertClose func()
-	if inline {
-		// Rewriting SSE events changes byte length and requires uncompressed stream.
-		w.Header().Del("Content-Length")
-		if ce != "" && !strings.EqualFold(ce, "identity") {
-			// Preserve bytes consumed by decoders that fail while reading headers.
-			var prefix bytes.Buffer
-			capture := &capturePrefix{src: resp.Body, buf: &prefix}
-			if dec, closeFn, decErr := openDecompressedReader(capture, ce); decErr == nil {
-				capture.buf = nil
-				w.Header().Del("Content-Encoding")
-				httpAlertBody = dec
-				httpAlertClose = closeFn
-			} else {
-				resp.Body = io.NopCloser(io.MultiReader(&prefix, resp.Body))
-				inline = false
+	if canInline && ce != "" && !strings.EqualFold(ce, "identity") && isSSE && record.Signal == SignalOn {
+		if p.forwardBufferedSSE(w, resp, ce, record) {
+			return
+		}
+	}
+	if canInline {
+		if body, closeFn, ok := prepareSSE(resp, ce, isSSE); ok {
+			if closeFn != nil {
+				defer closeFn()
 			}
-		} else {
-			httpAlertBody = resp.Body
-			httpAlertClose = func() {}
+			for _, k := range []string{"Content-Encoding", "Content-Length", "Content-MD5", "Digest", "ETag"} {
+				w.Header().Del(k)
+			}
+			w.WriteHeader(resp.StatusCode)
+			record.Transport = "http_sse"
+			lineSniffer := &sseLineSniffer{res: sseMetadataResult{Record: record, LooksLikeSSE: true}, onRejection: p.store.observeEffortError}
+			_ = streamHTTPAlertSSE(w, body, lineSniffer, p.store)
+			return
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
@@ -469,30 +373,25 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	var streamErr error
 	var rejected bytes.Buffer
 	inspectRejection := observeTurn && !info.warmup && (info.effort == "disabled" || info.effort == "persistent") && (resp.StatusCode == 400 || resp.StatusCode == 422)
-	if inline {
-		defer httpAlertClose()
-		lineSniffer := &sseLineSniffer{res: sseMetadataResult{Record: record, LooksLikeSSE: true}}
-		lineSniffer.onRejection = p.store.observeEffortError
-		_ = streamHTTPAlertSSE(w, httpAlertBody, lineSniffer, p.store)
-		return
-	}
 	{
 		flusher, canFlush := w.(http.Flusher)
-		shouldFlush := canFlush && (isSSE || (observeTurn && acceptsSSE))
+		shouldFlush := canFlush && (isSSE || (observeTurn && (acceptsSSE || plain)))
 
 		var sniffer *responseStreamSniffer
 		if shouldSniff {
 			sniffer = newResponseStreamSniffer(ce, isSSE, record, p.store)
 		}
 
-		buf := make([]byte, 32*1024)
+		buffer := streamBuffers.Get().(*[32 << 10]byte)
+		defer streamBuffers.Put(buffer)
+		buf := buffer[:]
 		var totalWritten int64
 		for {
 			n, readErr := resp.Body.Read(buf)
 			if n > 0 {
 				chunk := buf[:n]
-				if inspectRejection && rejected.Len() < 64*1024 {
-					rejected.Write(chunk)
+				if inspectRejection && rejected.Len() <= 64*1024 {
+					rejected.Write(chunk[:min(len(chunk), 64*1024+1-rejected.Len())])
 				}
 				if sniffer != nil {
 					sniffer.WriteChunk(chunk)
@@ -543,7 +442,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	rec.ResponseModel = meta.ResponseModel
 	rec.OutputTokens = meta.OutputTokens
 	rec.ReasoningTokens = meta.ReasoningTokens
-	p.store.Record(rec)
+	p.store.finishReply(rec, false)
 }
 
 func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
@@ -607,25 +506,12 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	defer clientConn.Close()
 	clientConn.SetReadLimit(maxWSMessageBytes)
 
-	var upWriteMu, clientWriteMu sync.Mutex
-	writeUp := func(msgType int, data []byte) error {
-		upWriteMu.Lock()
-		defer upWriteMu.Unlock()
-		return upConn.WriteMessage(msgType, data)
-	}
-	writeClient := func(msgType int, data []byte) error {
-		clientWriteMu.Lock()
-		defer clientWriteMu.Unlock()
-		return clientConn.WriteMessage(msgType, data)
-	}
+	writeUp := func(msgType int, data []byte) error { return writeEvent(upConn, msgType, data) }
+	writeClient := func(msgType int, data []byte) error { return writeEvent(clientConn, msgType, data) }
 	writeUpCtrl := func(msgType int, data []byte) error {
-		upWriteMu.Lock()
-		defer upWriteMu.Unlock()
 		return upConn.WriteControl(msgType, data, time.Now().Add(2*time.Second))
 	}
 	writeClientCtrl := func(msgType int, data []byte) error {
-		clientWriteMu.Lock()
-		defer clientWriteMu.Unlock()
 		return clientConn.WriteControl(msgType, data, time.Now().Add(2*time.Second))
 	}
 
@@ -645,6 +531,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	type wsTurnState struct {
 		mu                           sync.Mutex
+		ids                          wsResponseIDs
 		sessionModel                 string
 		record                       TurnRecord
 		active, structured, toolStep bool
@@ -652,6 +539,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	turn := &wsTurnState{}
 	resetPerTurnLocked := func() {
+		turn.ids.active = ""
 		turn.record = TurnRecord{}
 		turn.active = false
 		turn.structured = false
@@ -685,7 +573,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		for {
 			msgType, payload, readErr := clientConn.ReadMessage()
 			if readErr != nil {
-				_ = writeUpCtrl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+				_ = writeUpCtrl(websocket.CloseMessage, relayClose(readErr))
 				return
 			}
 			if msgType == websocket.TextMessage && len(payload) > 0 {
@@ -700,6 +588,9 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				case "response.create":
 					info := inspectRequest(payload, "")
 					turn.mu.Lock()
+					if turn.active {
+						turn.ids.cancel()
+					}
 					resetPerTurnLocked()
 					turn.active = !info.warmup && isResponsesTurnPath(targetURL.Path)
 					turn.structured = info.structured
@@ -723,6 +614,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 					}
 				case "response.cancel":
 					turn.mu.Lock()
+					turn.ids.cancel()
 					resetPerTurnLocked()
 					turn.mu.Unlock()
 				}
@@ -740,10 +632,12 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		defer cancel()
 		var tail replyTail
 		var generation uint64
+		buffer := streamBuffers.Get().(*[32 << 10]byte)
+		defer streamBuffers.Put(buffer)
 		for {
-			msgType, payload, readErr := upConn.ReadMessage()
+			msgType, payload, readErr := readEvent(upConn, buffer[:])
 			if readErr != nil {
-				_ = writeClientCtrl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+				_ = writeClientCtrl(websocket.CloseMessage, relayClose(readErr))
 				return
 			}
 			if msgType != websocket.TextMessage || len(payload) == 0 {
@@ -757,22 +651,40 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				}
 				continue
 			}
-			var out []replyEvent
-			var injector *turnAlertInjector
+			et := eventType(payload)
+			// Deltas cannot alter the verdict. Send them immediately, without a
+			// turn-state lock or tail allocation on the common path.
+			if et == "response.output_text.delta" && len(tail.pending) == 0 {
+				if writeClient(msgType, payload) != nil {
+					return
+				}
+				continue
+			}
+			var out, previous []replyEvent
 			{
-				et := gjson.GetBytes(payload, "type").String()
 				turn.mu.Lock()
 				if generation != turn.generation {
-					out = tail.release()
+					previous = tail.release()
 					tail.reset()
 					generation = turn.generation
 				}
 				event := replyEvent{payload, payload}
-				if !turn.active {
+				if !turn.active || turn.ids.unrelated(et, payload) {
 					out = append(out, event)
 				} else {
 					rec := &turn.record
-					rec.absorbEvent(payload)
+					if (et == "response.metadata" || et == "codex.response.metadata" || et == "response.created") && !gjson.ValidBytes(payload) {
+						turn.active = false
+						out = append(tail.release(), event)
+						turn.mu.Unlock()
+						for _, ev := range append(previous, out...) {
+							if writeClient(msgType, ev.raw) != nil {
+								return
+							}
+						}
+						continue
+					}
+					rec.absorbEvent(payload, et)
 					switch et {
 					case "codex.rate_limits":
 						if pt := gjson.GetBytes(payload, "plan_type").String(); pt != "" {
@@ -789,15 +701,18 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 							turn.toolStep = true
 						}
 					}
-					out = append(out, tail.push(event, et, !turn.toolStep && !turn.structured)...)
+					out = tail.push(event, et, !turn.toolStep && !turn.structured)
+					if len(out) == 0 && len(tail.pending) > 0 && len(payload) <= len(buffer) {
+						owned := bytes.Clone(payload)
+						tail.pending[len(tail.pending)-1] = replyEvent{owned, owned}
+					}
 					switch et {
 					case "response.completed", "response.done":
 						resp := gjson.GetBytes(payload, "response")
-						if successfulStatus(resp.Get("status").String()) && !turn.toolStep && !isIntermediateOnlyResponse(resp) {
+						if validCompletion(payload, resp) && !turn.toolStep && !isIntermediateOnlyResponse(resp) {
 							rec.OutputTokens = int(resp.Get("usage.output_tokens").Int())
 							rec.ReasoningTokens = int(resp.Get("usage.output_tokens_details.reasoning_tokens").Int())
-							injector = p.store.finishReply(*rec, len(tail.pending) > 0)
-							tail.applyCommentaryTo(injector)
+							out = append(out, tail.finish(p.store, *rec)...)
 						}
 						out = append(out, tail.release()...)
 						tail.reset()
@@ -813,14 +728,13 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 				}
 				turn.mu.Unlock()
 			}
-			for _, ev := range out {
-				extraFrames, outPayload := injector.ProcessEvent(ev.data)
-				for _, ef := range extraFrames {
-					if writeClient(websocket.TextMessage, ef) != nil {
-						return
-					}
+			for _, ev := range previous {
+				if writeClient(msgType, ev.raw) != nil {
+					return
 				}
-				if writeClient(websocket.TextMessage, outPayload) != nil {
+			}
+			for _, ev := range out {
+				if writeClient(websocket.TextMessage, ev.raw) != nil {
 					return
 				}
 			}
@@ -894,10 +808,4 @@ func firstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
 }

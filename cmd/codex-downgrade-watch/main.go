@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	appVersion        = "1.6.1"
+	appVersion        = mcp.ServerVersion
 	defaultListenAddr = "127.0.0.1:18765"
 	officialUpstream  = "https://chatgpt.com/backend-api/codex"
 	openAIAPIUpstream = "https://api.openai.com/v1"
@@ -111,7 +111,7 @@ func main() {
 		home := defaultCodexHome()
 		if _, err := os.Stat(filepath.Join(watchDir(home), "config.json")); err == nil && !needsUpgrade(home) {
 			if uiErr := runUI(nil); uiErr != nil {
-				fmt.Fprintf(os.Stderr, "打开状态看板失败: %v\n", uiErr)
+				fmt.Fprintf(os.Stderr, "无法打开检测结果: %v\n", uiErr)
 				pauseIfStandaloneConsole()
 				os.Exit(1)
 			}
@@ -175,13 +175,13 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Fprintf(os.Stderr, `codex-downgrade-watch v%s — Codex 降智检测 · 被动观察响应信号
+	fmt.Fprintf(os.Stderr, `codex-downgrade-watch v%s — Codex 降智检测 · 异常时在对话中提醒
 
 用法:
   codex-downgrade-watch wizard    # 交互式一键安装向导（双击 exe 自动进入）
-  codex-downgrade-watch ui        [--codex-home ~/.codex]  # 打开独立可视化检测小窗
+  codex-downgrade-watch ui        [--codex-home ~/.codex]  # 查看检测结果
   codex-downgrade-watch status    [--codex-home ~/.codex] [--verbose] [--json] [--limit 10]
-  codex-downgrade-watch alerts    <on|off|status> [--codex-home ~/.codex]  # 开关对话内自动提醒
+  codex-downgrade-watch alerts    <on|all|changes|off|status> [--codex-home ~/.codex]  # 开关对话内自动提醒
   codex-downgrade-watch doctor    [--codex-home ~/.codex]  # 一键自检与排障
   codex-downgrade-watch update    [--check] [--force]      # 一键校验并升级到最新版
   codex-downgrade-watch retest    [--codex-home ~/.codex]
@@ -245,6 +245,11 @@ func validateListenAddr(listenAddr string, allowRemote bool) error {
 	return nil
 }
 
+func localServer(handler http.Handler) *http.Server {
+	// Bound slow headers and unused keep-alives, never the duration of a turn.
+	return &http.Server{Handler: handler, ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 2 * time.Minute}
+}
+
 func runProxy(args []string) error {
 	fs := flag.NewFlagSet("proxy", flag.ExitOnError)
 	codexHome := fs.String("codex-home", defaultCodexHome(), "Codex home directory")
@@ -284,22 +289,24 @@ func runProxy(args []string) error {
 	}
 
 	upURL := resolveUpstreamPreset(upstreamRaw)
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", listenAddr, err)
+	}
+	defer ln.Close()
 	store, err := observer.NewStateStore(statePath, listenAddr, upURL)
 	if err != nil {
 		return err
 	}
+	defer store.Close()
 	store.SetAppVersion(appVersion)
 	proxy, err := observer.NewProxy(upURL, store)
 	if err != nil {
 		return err
 	}
-	ln, err := net.Listen("tcp", listenAddr)
-	if err != nil {
-		return fmt.Errorf("listen %s: %w", listenAddr, err)
-	}
 	fmt.Fprintf(os.Stderr, "[codex-downgrade-watch] v%s listening on http://%s -> %s (0 extra tokens)\n", appVersion, ln.Addr().String(), upURL)
 	fmt.Fprintf(os.Stderr, "[codex-downgrade-watch] status page: http://%s%sstatus\n", ln.Addr().String(), observer.ControlPrefix)
-	srv := &http.Server{Handler: proxy}
+	srv := localServer(proxy)
 	return srv.Serve(ln)
 }
 
@@ -317,10 +324,10 @@ func (h proxyHealth) matches(cfg watchConfig) bool {
 
 func readProxyHealth(listenAddr string) (proxyHealth, bool) {
 	var h proxyHealth
-	if strings.TrimSpace(listenAddr) == "" {
+	if !observer.IsLoopbackListenAddr(listenAddr) {
 		return h, false
 	}
-	client := &http.Client{Timeout: 800 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := localClient(800 * time.Millisecond)
 	resp, err := client.Get("http://" + listenAddr + observer.ControlPrefix + "health")
 	if err != nil {
 		return h, false
@@ -392,13 +399,14 @@ func runMCP(args []string) error {
 			fmt.Fprintf(os.Stderr, "[codex-downgrade-watch] proxy init failed: %v\n", pErr)
 			return false
 		}
-		srv := &http.Server{Handler: px}
+		srv := localServer(px)
 		srvMu.Lock()
 		ownedSrv = srv
 		srvMu.Unlock()
 		mcpSrv.SetStore(st)
 
 		go func() {
+			defer st.Close()
 			if sErr := srv.Serve(ln); sErr != nil && sErr != http.ErrServerClosed {
 				fmt.Fprintf(os.Stderr, "[codex-downgrade-watch] embedded proxy exited: %v\n", sErr)
 			}
@@ -505,37 +513,35 @@ func runStatus(args []string) error {
 	_ = fs.Parse(args)
 
 	cfg := loadWatchConfig(*codexHome)
-	var snap *observer.StateSnapshot
-	proxyAlive := false
-	client := &http.Client{Timeout: 2 * time.Second}
-	if resp, err := client.Get("http://" + cfg.ListenAddr + observer.ControlPrefix + "status?format=json"); err == nil {
-		defer resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			var s observer.StateSnapshot
-			if json.NewDecoder(resp.Body).Decode(&s) == nil {
-				snap = &s
-				proxyAlive = true
-			}
+	snap, proxyAlive, err := loadLocalStatus(cfg)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("读取历史记录失败，原文件未改动: %w", err)
 		}
-	}
-	if snap == nil {
-		s, err := observer.LoadSnapshot(cfg.StatePath)
-		if err != nil {
-			s = &observer.StateSnapshot{
-				ListenAddr:     cfg.ListenAddr,
-				UpstreamURL:    cfg.UpstreamURL,
-				OverallVerdict: observer.VerdictNoData,
-				OverallSummary: "等待下一次正常对话。",
-				RecentTurns:    []observer.TurnRecord{},
-			}
-		}
-		snap = s
+		snap = &observer.StateSnapshot{ListenAddr: cfg.ListenAddr, UpstreamURL: cfg.UpstreamURL,
+			ChangesOnly: true, OverallVerdict: observer.VerdictNoData, OverallSummary: "等待下一次正常对话。", RecentTurns: []observer.TurnRecord{}}
 	}
 
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(snap)
+	}
+
+	if !*verbose {
+		if !proxyAlive {
+			fmt.Println("检测已暂停。运行 codex-downgrade-watch daemon start 即可恢复。")
+			return nil
+		}
+		outcome := snap.Accounts[snap.ActiveAccountKey].Outcome()
+		fmt.Println(outcome.Title)
+		if outcome.CheckedAt != "" {
+			fmt.Println("上次检测 " + formatLocalTime(outcome.CheckedAt))
+		}
+		if snap.InlineAlertsDisabled {
+			fmt.Println("对话提醒已关闭。")
+		}
+		return nil
 	}
 
 	headline := verdictLabel(snap.OverallVerdict)
@@ -577,8 +583,11 @@ func runStatus(args []string) error {
 		}
 		fmt.Printf("  配额参考: %s\n", strings.Join(parts, " · "))
 	}
-	if snap.InlineAlertsDisabled {
-		fmt.Printf("  提醒开关: 🔇 已静音（后台仍在检测；运行 `codex-downgrade-watch alerts on` 恢复提醒）\n")
+	if snap.StorageIssue != "" {
+		fmt.Println("  注意：" + snap.StorageIssue)
+	}
+	if snap.InlineAlertsDisabled || !snap.ChangesOnly {
+		printPolicy(snap)
 	}
 	if snap.RecoveredAt != "" && snap.OverallVerdict == observer.VerdictNormal {
 		fmt.Printf("  信号恢复: %s\n", formatLocalTime(snap.RecoveredAt))
@@ -588,44 +597,16 @@ func runStatus(args []string) error {
 	}
 	fmt.Printf("  网页看板: http://%s%sstatus\n", snap.ListenAddr, observer.ControlPrefix)
 
-	if *verbose {
-		fmt.Printf("\n[技术详情] 上游: %s · 可比较 %d 轮（开启 %d / 缺失 %d / 连续缺失 %d） · 其他 %d\n",
-			snap.UpstreamURL, snap.FrontierTurns, snap.FrontierNormalTurns, snap.FrontierMissingTurns, snap.ConsecutiveMisses, snap.FrontierUnverifiedTurns)
-		start := 0
-		if *limit > 0 && len(snap.RecentTurns) > *limit {
-			start = len(snap.RecentTurns) - *limit
-		}
-		for i := len(snap.RecentTurns) - 1; i >= start; i-- {
-			t := snap.RecentTurns[i]
-			fmt.Printf("  [%s] %s request=%s effort=%s response=%s server=%s safety_buf=%s frames=%d values=%d ignored=%d turn_state=%t faster=%s out=%d rsn=%d -> %s %s\n",
-				formatLocalTime(t.Timestamp), t.Transport, t.RequestedModel, t.ReasoningEffort, t.ResponseModel, t.ServerModel, t.Signal, t.MetadataFrames, t.SignalValues, t.UnrelatedFrames, t.TurnStateObserved, t.FasterModel, t.OutputTokens, t.ReasoningTokens, t.Verdict, t.Note)
-		}
-		return nil
-	}
-
-	// Default clean human list: filter out skipped system/small-model turns.
-	var shown []observer.TurnRecord
-	for _, t := range snap.RecentTurns {
-		if t.Verdict != observer.VerdictSkipped {
-			shown = append(shown, t)
-		}
-	}
-	if len(shown) == 0 {
-		return nil
-	}
+	fmt.Printf("\n[技术详情] 上游: %s · 可比较 %d 轮（开启 %d / 缺失 %d / 连续缺失 %d） · 其他 %d\n",
+		snap.UpstreamURL, snap.FrontierTurns, snap.FrontierNormalTurns, snap.FrontierMissingTurns, snap.ConsecutiveMisses, snap.FrontierUnverifiedTurns)
 	start := 0
-	if *limit > 0 && len(shown) > *limit {
-		start = len(shown) - *limit
+	if *limit > 0 && len(snap.RecentTurns) > *limit {
+		start = len(snap.RecentTurns) - *limit
 	}
-	fmt.Printf("\n最近检测记录:\n")
-	for i := len(shown) - 1; i >= start; i-- {
-		t := shown[i]
-		m := t.RequestedModel
-		if m == "" {
-			m = t.ResponseModel
-		}
-		badge := verdictLabel(t.Verdict)
-		fmt.Printf("  %-12s  %-16s  %s\n", formatLocalTime(t.Timestamp), m, badge)
+	for i := len(snap.RecentTurns) - 1; i >= start; i-- {
+		t := snap.RecentTurns[i]
+		fmt.Printf("  [%s] %s request=%s effort=%s response=%s server=%s safety_buf=%s frames=%d values=%d ignored=%d turn_state=%t faster=%s out=%d rsn=%d -> %s %s\n",
+			formatLocalTime(t.Timestamp), t.Transport, t.RequestedModel, t.ReasoningEffort, t.ResponseModel, t.ServerModel, t.Signal, t.MetadataFrames, t.SignalValues, t.UnrelatedFrames, t.TurnStateObserved, t.FasterModel, t.OutputTokens, t.ReasoningTokens, t.Verdict, t.Note)
 	}
 	return nil
 }
@@ -645,7 +626,7 @@ func runUI(args []string) error {
 	if err := mcp.OpenDashboardWindow(dashURL); err != nil {
 		return fmt.Errorf("打开可视化窗口失败（可手动访问 %s）: %w", dashURL, err)
 	}
-	fmt.Printf("已打开可视化检测窗口: %s\n", dashURL)
+	fmt.Printf("已打开检测结果 %s\n", dashURL)
 	return nil
 }
 
@@ -662,51 +643,39 @@ func runAlerts(args []string) error {
 
 	cfg := loadWatchConfig(*codexHome)
 	if action == "status" {
-		snap, err := observer.LoadSnapshot(cfg.StatePath)
-		if err == nil && snap != nil && snap.InlineAlertsDisabled {
-			fmt.Println("对话内自动提醒: 🔇 已静音（后台仍正常检测，仅不向回复末尾插字）")
-		} else {
-			fmt.Println("对话内自动提醒: 🔔 已开启（监测信号变化）")
-		}
-		return nil
-	}
-	var enabled bool
-	switch action {
-	case "on", "enable", "true", "1":
-		enabled = true
-	case "off", "disable", "mute", "false", "0":
-		enabled = false
-	default:
-		return fmt.Errorf("usage: codex-downgrade-watch alerts <on|off|status> [--codex-home ~/.codex]")
-	}
-
-	client := &http.Client{Timeout: 2 * time.Second}
-	q := "false"
-	if enabled {
-		q = "true"
-	}
-	if resp, err := client.Post("http://"+cfg.ListenAddr+observer.ControlPrefix+"alerts?enabled="+q, "application/json", nil); err == nil {
-		_ = resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			printAlertsMsg(enabled)
+		snap, _, err := loadLocalStatus(cfg)
+		if os.IsNotExist(err) {
+			fmt.Println("默认仅在发现异常时提醒一次，正常回复保持原样。")
 			return nil
 		}
+		if err != nil {
+			return err
+		}
+		printPolicy(snap)
+		return nil
 	}
-	st, err := observer.NewStateStore(cfg.StatePath, cfg.ListenAddr, cfg.UpstreamURL)
+	var endpoint string
+	switch action {
+	case "on", "enable", "true", "1":
+		endpoint = "alerts?enabled=true"
+	case "off", "disable", "mute", "false", "0":
+		endpoint = "alerts?enabled=false"
+	case "all", "changes":
+		endpoint = "alerts?policy=" + action
+	default:
+		return fmt.Errorf("用法: codex-downgrade-watch alerts <on|all|changes|off|status> [--codex-home ~/.codex]")
+	}
+	snap, err := changeObserver(cfg, endpoint, func(s *observer.StateStore) observer.StateSnapshot {
+		if action == "all" || action == "changes" {
+			return s.SetAlertPolicy(action == "changes")
+		}
+		return s.SetInlineAlertsEnabled(endpoint == "alerts?enabled=true")
+	})
 	if err != nil {
 		return err
 	}
-	st.SetInlineAlertsEnabled(enabled)
-	printAlertsMsg(enabled)
+	printPolicy(&snap)
 	return nil
-}
-
-func printAlertsMsg(enabled bool) {
-	if enabled {
-		fmt.Println("🔔 已开启 Codex 对话内自动提醒（监测信号变化）。")
-	} else {
-		fmt.Println("🔇 已静音 Codex 对话内提醒（后台仍零消耗检测，可随时在看板或用 `alerts on` 恢复）。")
-	}
 }
 
 func runRetest(args []string) error {
@@ -714,19 +683,9 @@ func runRetest(args []string) error {
 	codexHome := fs.String("codex-home", defaultCodexHome(), "Codex home directory")
 	_ = fs.Parse(args)
 	cfg := loadWatchConfig(*codexHome)
-	client := &http.Client{Timeout: 2 * time.Second}
-	if resp, err := client.Post("http://"+cfg.ListenAddr+observer.ControlPrefix+"retest", "application/json", nil); err == nil {
-		_ = resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			fmt.Println("已开始新一轮观测，原有记录保留。")
-			return nil
-		}
-	}
-	st, err := observer.NewStateStore(cfg.StatePath, cfg.ListenAddr, cfg.UpstreamURL)
-	if err != nil {
+	if _, err := changeObserver(cfg, "retest", (*observer.StateStore).StartRetest); err != nil {
 		return err
 	}
-	st.StartRetest()
 	fmt.Println("已开始新一轮观测，原有记录保留。")
 	return nil
 }
@@ -741,20 +700,14 @@ func runSimulate(args []string) error {
 	_ = fs.Parse(args[1:])
 
 	cfg := loadWatchConfig(*codexHome)
-	client := &http.Client{Timeout: 2 * time.Second}
-	var snap observer.StateSnapshot
-	resp, err := client.Post("http://"+cfg.ListenAddr+observer.ControlPrefix+"simulate?mode="+url.QueryEscape(mode), "application/json", nil)
-	if err == nil {
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&snap) != nil {
-			return fmt.Errorf("本地代理未确认演练状态")
-		}
-	} else {
-		st, err := observer.NewStateStore(cfg.StatePath, cfg.ListenAddr, cfg.UpstreamURL)
-		if err != nil {
-			return err
-		}
-		snap = st.SetSimulation(mode)
+	switch mode {
+	case "downgraded", "downgrade", "still", "still_downgraded", "recover", "recovered", "off":
+	default:
+		return fmt.Errorf("无法识别演练选项 %q，已有设置保持不变", mode)
+	}
+	snap, err := changeObserver(cfg, "simulate?mode="+url.QueryEscape(mode), func(s *observer.StateStore) observer.StateSnapshot { return s.SetSimulation(mode) })
+	if err != nil {
+		return err
 	}
 	switch {
 	case mode == "off":
@@ -764,7 +717,7 @@ func runSimulate(args []string) error {
 	case snap.PendingSimulation == "":
 		return fmt.Errorf("无法设置演练，请检查参数")
 	default:
-		fmt.Println("下一条适合显示提醒的文本回复将演练一次信号提示。")
+		fmt.Println("将在下一条合适的回复中预览提醒。")
 	}
 	return nil
 }
@@ -774,19 +727,12 @@ func runClear(args []string) error {
 	codexHome := fs.String("codex-home", defaultCodexHome(), "Codex home directory")
 	_ = fs.Parse(args)
 	cfg := loadWatchConfig(*codexHome)
-	client := &http.Client{Timeout: 2 * time.Second}
-	if resp, err := client.Post("http://"+cfg.ListenAddr+observer.ControlPrefix+"clear", "application/json", nil); err == nil {
-		_ = resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			fmt.Println("已清空本地观测记录。")
-			return nil
-		}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("用法: codex-downgrade-watch clear [--codex-home ~/.codex]")
 	}
-	st, err := observer.NewStateStore(cfg.StatePath, cfg.ListenAddr, cfg.UpstreamURL)
-	if err != nil {
+	if _, err := changeObserver(cfg, "clear?scope=all", (*observer.StateStore).Clear); err != nil {
 		return err
 	}
-	st.Clear()
 	fmt.Println("已清空本地观测记录。")
 	return nil
 }
@@ -842,7 +788,10 @@ func restoreManagedRoute(raw string, cfg watchConfig) string {
 		}
 		return setTopLevelString(raw, "openai_base_url", cfg.OriginalOpenAIBaseURL)
 	}
-	if cfg.ProviderName != "" && !strings.EqualFold(cfg.ProviderName, "openai") && cfg.OriginalBaseURL != "" && detectProviderBaseURL(raw, cfg.ProviderName) == local {
+	if cfg.ProviderName != "" && !strings.EqualFold(cfg.ProviderName, "openai") && detectProviderBaseURL(raw, cfg.ProviderName) == local {
+		if cfg.OriginalBaseURL == "" {
+			return removeProviderBaseURL(raw, cfg.ProviderName)
+		}
 		return rewriteProviderBaseURL(raw, cfg.ProviderName, cfg.OriginalBaseURL)
 	}
 	return raw
@@ -859,7 +808,7 @@ func runInstall(args []string) error {
 	autostart := fs.Bool("autostart", false, "Register user-level OS login autostart for background proxy")
 	legacyMCP := fs.Bool("legacy-mcp", false, "Also write top-level [mcp_servers] block for older Codex CLI builds")
 	noPath := fs.Bool("no-path", false, "Do not add binary directory to user PATH")
-	noWelcome := fs.Bool("no-welcome", false, "Skip one-time activation confirmation banner on first normal reply")
+	_ = fs.Bool("no-welcome", false, "Compatibility flag. Normal replies are always silent by default.")
 	_ = fs.Parse(args)
 
 	explicit := map[string]bool{}
@@ -968,24 +917,28 @@ func runInstall(args []string) error {
 	} else {
 		if isCustomProvider {
 			providerName = activeProvider
-			if curBase := detectProviderBaseURL(rawToml, activeProvider); curBase != "" && !isLocalhostURL(curBase) {
+			if curBase := detectProviderBaseURL(rawToml, activeProvider); !existing || curBase != local {
 				origBaseURL = curBase
 			}
 		} else {
 			providerName = "openai"
-			if curTopOpenAIBase != "" && !isLocalhostURL(curTopOpenAIBase) {
+			if !existing || curTopOpenAIBase != local {
 				origOpenAIBaseURL = curTopOpenAIBase
 			}
 		}
 	}
 
-	if isLocalhostURL(targetUpstream) {
-		return fmt.Errorf("拒绝将上游设为本地回环地址 %q（避免代理自循环），请显式传 --upstream official 或真实上游 URL", targetUpstream)
+	if _, err := observer.ParseUpstream(targetUpstream, listenAddr); err != nil {
+		return err
 	}
-
-	u, parseErr := url.Parse(targetUpstream)
-	if parseErr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
-		return fmt.Errorf("上游地址不可用，未修改路由")
+	// Preserve even a previous local relay when the user explicitly selects
+	// another provider. Never copy embedded credentials into watch config.
+	for _, original := range []string{origBaseURL, origOpenAIBaseURL} {
+		if original != "" {
+			if _, err := observer.ParseUpstream(original, ""); err != nil {
+				return err
+			}
+		}
 	}
 	restart := running && (listenAddr != existingCfg.ListenAddr || !oldHealth.matches(watchConfig{UpstreamURL: targetUpstream}))
 	if restart {
@@ -1078,18 +1031,6 @@ func runInstall(args []string) error {
 		return fmt.Errorf("write config.toml: %w", err)
 	}
 
-	// Arm a one-time gentle "上岗报到" banner on fresh installs (zero prior turns)
-	// so first-time users immediately know detection is live on their first normal reply.
-	if !*noWelcome && !existing {
-		prevSnap, prevErr := observer.LoadSnapshot(statePath)
-		if prevErr != nil || prevSnap == nil || (prevSnap.FrontierTurns == 0 && prevSnap.TotalObservedTurns == 0) {
-			if st, sErr := observer.NewStateStore(statePath, listenAddr, targetUpstream); sErr == nil {
-				st.SetAppVersion(appVersion)
-				st.ArmWelcome()
-			}
-		}
-	}
-
 	var pathNote string
 	if !*noPath && !isUnderTempDir(home) {
 		_, pathNote = ensureUserPath(filepath.Dir(dstBin))
@@ -1110,26 +1051,24 @@ func runInstall(args []string) error {
 		}
 	}
 
-	fmt.Printf("安装完成（codex-downgrade-watch v%s，纯代码零额外消耗）:\n", appVersion)
-	fmt.Printf("  程序:     %s\n", dstBin)
+	fmt.Printf("Codex 降智检测 v%s 已安装。请重新打开 Codex。\n", appVersion)
 	if pathNote != "" {
-		fmt.Printf("  命令快捷: %s\n", pathNote)
+		fmt.Println(pathNote)
 	}
-	fmt.Printf("  原生插件: %s（已在 Codex「插件」页注册并启用）\n", pluginFullID)
 	if portShifted {
-		fmt.Printf("  端口避让: 默认端口 18765 已被占用，已自动切换至 %s\n", listenAddr)
+		fmt.Printf("默认端口已占用，已自动改用 %s。\n", listenAddr)
 	}
-	fmt.Printf("  上游转发: %s -> %s\n", localProxyURLForUpstream(listenAddr, targetUpstream), targetUpstream)
-	fmt.Printf("  状态面板: http://%s%sstatus\n", listenAddr, observer.ControlPrefix)
-	if !*startBg && !*autostart {
-		fmt.Printf("  提示:     默认随 Codex 插件自动运行（不写开机注册表）；若希望完全后台常驻，可加 `--autostart`。\n")
+	if *noRoute {
+		fmt.Println("保留了原有连接设置，请确认对话已接入本机插件。")
+	} else {
+		fmt.Println("疑似降智时默认在对话里提醒一次，正常时不打扰。")
 	}
 
 	if !isCustomProvider && strings.TrimSpace(os.Getenv("OPENAI_API_KEY")) != "" && strings.EqualFold(*upstream, "auto") && origOpenAIBaseURL == "" {
-		fmt.Printf("  [注意]    检测到环境变量 OPENAI_API_KEY：当前默认路由指向 ChatGPT OAuth (%s)。如果你使用官方 API Key 按量接口，请运行 `codex-downgrade-watch uninstall`（API Key 接口不走 ChatGPT 安全缓冲，不适用该检测）。\n", officialUpstream)
+		fmt.Println("当前按 ChatGPT 登录方式安装。如使用官方按量 API，请运行 codex-downgrade-watch uninstall，暂不支持该方式。")
 	}
 	if profs := detectProfileProviders(rawToml); len(profs) > 0 {
-		fmt.Printf("  [注意]    检测到 config.toml 的 [profiles.*] 覆盖了 model_provider（%s），当前仅自动接入默认激活 provider。\n", strings.Join(profs, ", "))
+		fmt.Printf("仅接入当前默认连接。使用其他配置（%s）时，请单独确认检测是否生效。\n", strings.Join(profs, ", "))
 	}
 	return nil
 }
@@ -1170,7 +1109,7 @@ func runUninstall(args []string) error {
 			removeUserPath(filepath.Dir(installedBinPath(home)))
 		}
 		wDir := watchDir(home)
-		for _, f := range []string{"config.json", "state.json", "proxy.log", "proxy.pid"} {
+		for _, f := range []string{"config.json", "state.json", "state.json.turns", "proxy.log", "proxy.pid"} {
 			_ = os.Remove(filepath.Join(wDir, f))
 		}
 		_ = os.Remove(installedBinPath(home) + ".old")

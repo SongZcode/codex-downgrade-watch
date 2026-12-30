@@ -18,7 +18,7 @@ func OpenDashboardWindow(targetURL string) error {
 	switch runtime.GOOS {
 	case "windows":
 		if browser := findWindowsAppBrowser(); browser != "" {
-			cmd := exec.Command(browser, "--app="+targetURL, "--window-size=780,760")
+			cmd := exec.Command(browser, "--app="+targetURL, "--window-size=460,420")
 			if err := cmd.Start(); err == nil {
 				_ = cmd.Process.Release()
 				return nil
@@ -37,7 +37,7 @@ func OpenDashboardWindow(targetURL string) error {
 			"/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
 		} {
 			if st, err := os.Stat(app); err == nil && !st.IsDir() {
-				cmd := exec.Command(app, "--app="+targetURL, "--window-size=780,760")
+				cmd := exec.Command(app, "--app="+targetURL, "--window-size=460,420")
 				if err := cmd.Start(); err == nil {
 					_ = cmd.Process.Release()
 					return nil
@@ -54,7 +54,7 @@ func OpenDashboardWindow(targetURL string) error {
 	default:
 		for _, bin := range []string{"google-chrome", "chromium", "chromium-browser", "microsoft-edge"} {
 			if p, err := exec.LookPath(bin); err == nil {
-				cmd := exec.Command(p, "--app="+targetURL, "--window-size=780,760")
+				cmd := exec.Command(p, "--app="+targetURL, "--window-size=460,420")
 				if err := cmd.Start(); err == nil {
 					_ = cmd.Process.Release()
 					return nil
