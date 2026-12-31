@@ -233,3 +233,68 @@ func TestSSEInlineOneByteReaderDoesNotAliasClosingFrames(t *testing.T) {
 		}
 	}
 }
+
+func TestNonStreamingTextEveryReply(t *testing.T) {
+	const request = `{"model":"gpt-5.4","stream":false}`
+	const structured = `{"model":"gpt-5.4","text":{"format":{"type":"json_schema"}}}`
+	const lower = `{"model":"gpt-5.4-mini","status":"completed","custom":12345678901234567890.00,"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}]}`
+	const expected = `Hello\n\n⚠️ **已检测到降智**`
+	for _, tc := range []struct {
+		name, request, response string
+		alert                   bool
+	}{
+		{"text", request, lower, true},
+		{"whitespace", request, "\n  " + lower + "\n", true},
+		{"normal", request, strings.Replace(lower, "gpt-5.4-mini", "gpt-5.4", 1), false},
+		{"schema", structured, lower, false},
+		{"json-answer", request, strings.Replace(lower, "Hello", `{\"ok\":true}`, 1), false},
+		{"code", request, strings.Replace(lower, "Hello", "~~~go", 1), false},
+		{"duplicate", request, strings.Replace(lower, "Hello", expected, 1), false},
+		{"partial", request, strings.Replace(lower, "completed", "incomplete", 1), false},
+		{"user-text", request, strings.Replace(lower, "assistant", "user", 1), false},
+		{"commentary", request, strings.Replace(lower, `"role":`, `"phase":"commentary","role":`, 1), false},
+		{"tool", request, strings.Replace(lower, `"message"`, `"function_call"`, 1), false},
+		{"truncated", request, lower[:len(lower)-2], false},
+		{"oversize", request, strings.Replace(lower, "Hello", strings.Repeat("x", maxJSONFallbackBytes), 1), false},
+	} {
+		for _, encoding := range []string{"", "gzip", "zstd"} {
+			t.Run(tc.name+"_"+encoding, func(t *testing.T) {
+				wire := []byte(tc.response)
+				if encoding != "" {
+					wire = encoded(t, wire, encoding)
+				}
+				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json; charset=utf-8")
+					w.Header().Set("ETag", "original")
+					w.Header().Set(HeaderSafetyBufferingEnabled, "true")
+					if encoding != "" {
+						w.Header().Set("Content-Encoding", encoding)
+					}
+					w.WriteHeader(http.StatusOK)
+					w.(http.Flusher).Flush()
+					_, _ = w.Write(wire)
+				}))
+				defer upstream.Close()
+				s, _ := NewStateStore("", "", "")
+				defer s.Close()
+				p, _ := NewProxy(upstream.URL, s)
+				for i := 0; i < 3; i++ {
+					req := httptest.NewRequest("POST", "http://localhost/responses", strings.NewReader(tc.request))
+					if encoding != "" {
+						req.Header.Set("Accept-Encoding", encoding)
+					}
+					w := httptest.NewRecorder()
+					p.ServeHTTP(w, req)
+					body := w.Body.Bytes()
+					if tc.alert {
+						if string(body) != strings.Replace(tc.response, "Hello", expected, 1) || w.Header().Get("ETag") != "" || w.Header().Get("Content-Encoding") != "" || s.Snapshot().TotalObservedTurns != i+1 {
+							t.Fatalf("turn %d: inconsistent envelope, headers or history (%d bytes)", i+1, len(body))
+						}
+					} else if !bytes.Equal(wire, body) || w.Header().Get("ETag") != "original" || w.Header().Get("Content-Encoding") != encoding {
+						t.Fatalf("turn %d: modified a protected response (%d bytes)", i+1, len(body))
+					}
+				}
+			})
+		}
+	}
+}

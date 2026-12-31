@@ -6,6 +6,7 @@ import (
 	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -13,15 +14,16 @@ import (
 
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
+	"github.com/tidwall/gjson"
 )
 
-// Detect text/plain streams without waiting for an arbitrary number of bytes.
+// Distinguish streams from JSON objects without stalling on a short reply.
 // An initial short heartbeat may be the only data for many seconds.
-func looksLikeSSE(b *bufio.Reader) bool {
+func sniffReply(b *bufio.Reader) (stream, object bool) {
 	for i := 1; i <= 256; i++ {
 		p, err := b.Peek(i)
 		if err != nil {
-			return false
+			return false, false
 		}
 		if len(p) < 3 && bytes.HasPrefix([]byte("\xef\xbb\xbf"), p) {
 			continue
@@ -30,18 +32,21 @@ func looksLikeSSE(b *bufio.Reader) bool {
 		if len(p) == 0 {
 			continue
 		}
+		if p[0] == '{' {
+			return false, true
+		}
 		if p[0] == ':' {
-			return true
+			return true, false
 		}
 		for _, prefix := range []string{"event:", "data:", "id:", "retry:"} {
 			if p[0] == prefix[0] {
 				head, err := b.Peek(i + len(prefix) - 1)
-				return err == nil && bytes.Equal(head[i-1:], []byte(prefix))
+				return err == nil && bytes.Equal(head[i-1:], []byte(prefix)), false
 			}
 		}
-		return false
+		return false, false
 	}
-	return false
+	return false, false
 }
 
 type capturePrefix struct {
@@ -161,29 +166,92 @@ func (p *Proxy) forwardBufferedSSE(w http.ResponseWriter, resp *http.Response, c
 // Return a decoded reader only after seeing a usable stream. Otherwise put
 // every consumed byte back in front of the source (including compressed JSON
 // and invalid compression headers). The caller closes the original body.
-func prepareSSE(resp *http.Response, ce string, declared bool) (io.Reader, func(), bool) {
+func prepareSSE(resp *http.Response, ce string, declared bool) (io.Reader, func(), bool, bool) {
 	if ce == "" || strings.EqualFold(ce, "identity") {
 		if declared {
-			return resp.Body, nil, true
+			return resp.Body, nil, true, false
 		}
 		buf := bufio.NewReader(resp.Body)
-		if looksLikeSSE(buf) {
-			return buf, nil, true
+		stream, object := sniffReply(buf)
+		if stream {
+			return buf, nil, true, false
 		}
 		resp.Body = io.NopCloser(buf)
-		return nil, nil, false
+		return nil, nil, false, object
 	}
+	var object bool
 	var prefix bytes.Buffer
 	src := &capturePrefix{src: resp.Body, buf: &prefix}
 	dec, closeFn, err := openDecompressedReader(src, ce)
 	if err == nil {
 		buf := bufio.NewReader(dec)
-		if _, err = buf.Peek(1); err == nil && (declared || looksLikeSSE(buf)) {
-			src.buf = nil
-			return buf, closeFn, true
+		if _, err = buf.Peek(1); err == nil {
+			stream := declared
+			if !declared {
+				stream, object = sniffReply(buf)
+			}
+			if stream {
+				src.buf = nil
+				return buf, closeFn, true, false
+			}
 		}
 		closeFn()
 	}
 	resp.Body = io.NopCloser(io.MultiReader(&prefix, resp.Body))
-	return nil, nil, false
+	return nil, nil, false, object
+}
+
+func clearBodyHeaders(h http.Header) {
+	for _, key := range []string{"Content-Encoding", "Content-Length", "Content-MD5", "Digest", "Content-Digest", "Repr-Digest", "ETag"} {
+		h.Del(key)
+	}
+}
+
+// A JSON Responses envelope can carry a plain final answer. Only change its
+// final output_text string, never structured model output or tool arguments.
+// Keep the original wire representation unless a notice is actually added.
+func (p *Proxy) forwardJSONReply(w http.ResponseWriter, resp *http.Response, ce string, rec TurnRecord) bool {
+	if resp.ContentLength > maxJSONFallbackBytes {
+		return false
+	}
+	wire, err := io.ReadAll(io.LimitReader(resp.Body, maxJSONFallbackBytes+1))
+	if len(wire) > maxJSONFallbackBytes {
+		resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(wire), resp.Body))
+		return false
+	}
+	if err == nil {
+		if decoded, ok := decompressPayload(wire, ce, maxJSONFallbackBytes); ok {
+			if updated := p.appendJSONNotice(decoded, rec); updated != nil {
+				clearBodyHeaders(w.Header())
+				wire = updated
+			}
+		}
+	}
+	w.WriteHeader(resp.StatusCode)
+	_, _ = w.Write(wire)
+	return true
+}
+
+func (p *Proxy) appendJSONNotice(raw []byte, rec TurnRecord) []byte {
+	meta := sseMetadataResult{Record: rec}
+	meta.observeJSON(raw)
+	rec, ok := meta.completedJSON()
+	if !ok || p.store.recordIfSilent(rec) {
+		return nil
+	}
+	root := gjson.ParseBytes(raw)
+	target, ok := finalMessage(root)
+	slot := target.text
+	// Check byte offsets before committing an alert. A conflicting summary
+	// or machine-readable output must reach the caller unmodified.
+	end := slot.Index + len(slot.Raw)
+	eligible := ok && root.Get("output").IsArray() && !root.Get("output_text").Exists() &&
+		slot.Index >= 0 && end <= len(raw) && len(slot.Raw) >= 2 && string(raw[slot.Index:end]) == slot.Raw &&
+		canAppendNotice(slot.String())
+	notice := p.store.finishReply(rec, eligible)
+	if notice == nil {
+		return nil
+	}
+	encoded, _ := json.Marshal(notice.text)
+	return patchClosing(raw, slot, encoded[1:len(encoded)-1], 0)
 }

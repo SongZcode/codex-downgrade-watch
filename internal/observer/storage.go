@@ -31,6 +31,9 @@ type stateDisk struct {
 type checkpointFile struct {
 	StateSnapshot
 	Checkpoint string `json:"checkpoint,omitempty"`
+	// The pre-1.7.3 default was changes_only=true. This marker separates
+	// old defaults from users explicitly choosing that policy after upgrade.
+	ReplyPolicyVersion int `json:"reply_policy_version,omitempty"`
 }
 
 type turnEntry struct {
@@ -46,15 +49,15 @@ func LoadSnapshot(path string) (*StateSnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Releases before quiet mode omitted this setting. They may also carry
-	// a pending welcome banner, which is no longer part of the schema. Save
-	// explicit false so an opt-in to repeat notices survives a restart.
-	disk := checkpointFile{StateSnapshot: StateSnapshot{ChangesOnly: true}}
+	var disk checkpointFile
 	if err = json.Unmarshal(raw, &disk); err != nil {
 		return nil, err
 	}
 	if disk.Version > 6 || disk.Version < 0 || (disk.Version == 0 && disk.RecentTurns == nil && disk.Accounts == nil) {
 		return nil, errors.New("unsupported state file")
+	}
+	if disk.ReplyPolicyVersion == 0 {
+		disk.ChangesOnly = false
 	}
 	s := &StateStore{snapshot: disk.StateSnapshot}
 	s.ensureMapsLocked()
@@ -174,7 +177,7 @@ func (s *StateStore) persistLocked() (err error) {
 		return err
 	}
 	id := rand.Text()
-	raw, err := json.Marshal(checkpointFile{StateSnapshot: s.snapshot, Checkpoint: id})
+	raw, err := json.Marshal(checkpointFile{StateSnapshot: s.snapshot, Checkpoint: id, ReplyPolicyVersion: 1})
 	if err != nil {
 		return err
 	}

@@ -145,7 +145,7 @@ func TestLocalDoctorAndOfflineControls(t *testing.T) {
 	if err := runAlerts(append([]string{"on"}, cli...)); err != nil {
 		t.Fatal(err)
 	}
-	if s.InlineAlertsDisabled() || !s.Snapshot().ChangesOnly || upstreamCalls.Load() != 0 {
+	if s.InlineAlertsDisabled() || s.Snapshot().ChangesOnly || upstreamCalls.Load() != 0 {
 		t.Fatal("control operation touched upstream or lost preferences")
 	}
 }

@@ -25,8 +25,8 @@ func TestPreviousRouteCannotClaimNotification(t *testing.T) {
 	if r := s.finishReply(next, true); r == nil || r.kind != AlertMissing {
 		t.Fatal("missed new route incident")
 	}
-	if s.finishReply(next, true) != nil {
-		t.Fatal("duplicated alert")
+	if n := s.finishReply(next, true); n == nil || n.text != downgradeFooter {
+		t.Fatal("new route did not keep warning")
 	}
 	s.SelectRoute("a", "gen-a2", "https://a.example/v1", false)
 	if s.finishReply(previous, true) != nil {

@@ -13,14 +13,14 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func TestQuietInstallMigrationAndPolicies(t *testing.T) {
+func TestEveryReplyMigrationAndPolicies(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	// A v1.6.1 installation may be waiting to greet the user after upgrade.
 	if err := os.WriteFile(path, []byte(`{"version":6,"welcome_pending":true,"app_version":"1.6.1","recent_turns":[],"accounts":{}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	s := newTestDisk(t, path)
-	if !s.Snapshot().ChangesOnly {
+	if s.Snapshot().ChangesOnly {
 		t.Fatal("old default not migrated")
 	}
 	r := benchmarkRecord(1)
@@ -35,18 +35,18 @@ func TestQuietInstallMigrationAndPolicies(t *testing.T) {
 	if s.finishReply(r, true) != nil || s.finishReply(r, false) != nil {
 		t.Fatal("premature or unsafe injection")
 	}
-	if notice := s.finishReply(r, true); notice == nil || notice.text != missingFooter {
+	if notice := s.finishReply(r, true); notice == nil || notice.text != downgradeFooter {
 		t.Fatal("deferred alert lost")
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
 	s = newTestDisk(t, path)
-	if s.finishReply(r, true) != nil {
-		t.Fatal("restart repeated the same incident")
+	if next := s.finishReply(r, true); next == nil || next.text != downgradeFooter {
+		t.Fatal("restart suppressed the next affected reply")
 	}
 	r.Signal = SignalOn
-	if s.finishReply(r, false) != nil || s.finishReply(r, true) != nil || s.Snapshot().PendingRecoveryNotice {
+	if s.finishReply(r, false) != nil || s.finishReply(r, true) != nil {
 		t.Fatal("quiet recovery leaked")
 	}
 	s.SetAlertPolicy(false)
@@ -68,13 +68,83 @@ func TestQuietInstallMigrationAndPolicies(t *testing.T) {
 	}
 	r.Signal = SignalOn
 	s.finishReply(r, false)
-	if !s.Snapshot().PendingRecoveryNotice {
-		t.Fatal("opt-in recovery not deferred")
-	}
-	s.SetAlertPolicy(true)
-	s.SetAlertPolicy(false)
 	if s.finishReply(r, true) != nil {
-		t.Fatal("stale recovery resurrected")
+		t.Fatal("normal prose received a deferred recovery notice")
+	}
+}
+
+// A 1.7.2 installation stored the old default as changes_only=true.
+// Upgrade once, keep mute and honor later explicit policy choices on disk.
+func TestSavedAlertsPolicyUpgrade(t *testing.T) {
+	for _, muted := range []bool{true, false} {
+		path := filepath.Join(t.TempDir(), "state.json")
+		data, err := json.Marshal(map[string]any{
+			"version": 6, "app_version": "1.7.2", "changes_only": true,
+			"pending_recovery_notice": true, "inline_alerts_disabled": muted,
+			"accounts": map[string]any{}, "recent_turns": []any{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		s := newTestDisk(t, path)
+		if cfg := s.Snapshot(); cfg.ChangesOnly || cfg.InlineAlertsDisabled != muted {
+			t.Fatal("wrong migrated settings")
+		}
+		r := benchmarkRecord(1)
+		if s.finishReply(r, true) != nil {
+			t.Fatal("unexpected recovery after upgrade")
+		}
+		r.ResponseModel = "gpt-5.4-mini"
+		for range 3 {
+			n := s.finishReply(r, true)
+			if muted && n != nil || !muted && (n == nil || n.text != downgradeFooter) {
+				t.Fatal("upgrade behavior", muted)
+			}
+		}
+		s.SetAlertPolicy(true)
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		s = newTestDisk(t, path)
+		if !s.Snapshot().ChangesOnly {
+			t.Fatal("explicit changes policy lost on restart")
+		}
+		r.ResponseModel = r.RequestedModel
+		if s.finishReply(r, true) != nil {
+			t.Fatal("recovery must be silent")
+		}
+		r.ResponseModel = "gpt-5.4-mini"
+		if s.finishReply(r, true) == nil || s.finishReply(r, true) != nil {
+			t.Fatal("changes-only policy not honored")
+		}
+		s.SetAlertPolicy(false)
+		for range 3 {
+			if n := s.finishReply(r, true); n == nil || n.text != downgradeFooter {
+				t.Fatal("ongoing incident suppressed after enabling all")
+			}
+		}
+	}
+}
+
+func TestPerReplyNoticeDeduplicatesOnlyRetries(t *testing.T) {
+	s, _ := NewStateStore("", "", "")
+	defer s.Close()
+	r := benchmarkRecord(0)
+	r.ResponseModel = "gpt-5.4-mini"
+	for _, key := range []string{"a", "b", "c", "d", "e"} {
+		r.TurnKey = key
+		if n := s.finishReply(r, true); n == nil || n.text != "\n\n⚠️ **已检测到降智**" {
+			t.Fatalf("missing footer on turn %s", key)
+		}
+		if s.finishReply(r, true) != nil {
+			t.Fatalf("retried turn %s got two footers", key)
+		}
+	}
+	if s.Snapshot().TotalObservedTurns != 5 {
+		t.Fatal("retries affected history")
 	}
 }
 
@@ -99,11 +169,11 @@ func TestReportOnlyLowerComparableModelNamesInChat(t *testing.T) {
 		r := benchmarkRecord(1)
 		r.RequestedModel, r.ResponseModel = tc.requested, tc.reported
 		n := s.finishReply(r, true)
-		if (n != nil) != tc.notify || (n != nil && n.text != mismatchFooter) {
+		if (n != nil) != tc.notify || (n != nil && n.text != downgradeFooter) {
 			t.Errorf("%s -> %s: %v", tc.requested, tc.reported, n)
 		}
-		if s.finishReply(r, true) != nil {
-			t.Error("repeated name notice", tc)
+		if again := s.finishReply(r, true); (again != nil) != tc.notify || (again != nil && again.text != downgradeFooter) {
+			t.Error("inconsistent result on next reply", tc)
 		}
 	}
 }
@@ -147,7 +217,7 @@ func TestConversationNoticeInAbbreviatedStreams(t *testing.T) {
 				t.Fatal("changed first missing response")
 			}
 			got := inlineFixture(t, s, raw)
-			if joined := strings.Join(assertMonotonicSSE(t, got), ""); joined != answer+missingFooter {
+			if joined := strings.Join(assertMonotonicSSE(t, got), ""); joined != answer+downgradeFooter {
 				t.Fatal(joined)
 			}
 			if strings.Count(got, "9876543210987654321.00") != 2 {
@@ -177,15 +247,15 @@ func TestConversationNoticeInAbbreviatedStreams(t *testing.T) {
 				default:
 					continue
 				}
-				if gjson.Get(data, path).String() != answer+missingFooter {
+				if gjson.Get(data, path).String() != answer+downgradeFooter {
 					t.Fatal("lost notice", data)
 				}
 			}
 			if itemCount != 1 || completionCount != 1 {
 				t.Fatal("missing or duplicate final message", itemCount, completionCount)
 			}
-			if third := inlineFixture(t, s, raw); third != raw {
-				t.Fatal("changed repeated missing response")
+			if third := inlineFixture(t, s, raw); third != got {
+				t.Fatal("different footer on repeated missing response")
 			}
 		})
 	}
@@ -234,6 +304,37 @@ func TestCurrentAndLegacyNoticesRoundTrip(t *testing.T) {
 	}
 }
 
+func TestNoticeOutsideCodeAndNoDuplicate(t *testing.T) {
+	for _, fence := range []string{"~~~", "\x60\x60\x60"} {
+		code := fence + "go\nprintln(1)\n" + fence
+		s, _ := NewStateStore("", "", "")
+		escaped, _ := json.Marshal(code)
+		raw := buildSampleSSETurn(string(escaped[1:len(escaped)-1]), false)
+		inlineFixture(t, s, raw)
+		got := strings.Join(assertMonotonicSSE(t, inlineFixture(t, s, raw)), "")
+		if got != code+downgradeFooter {
+			t.Fatalf("misplaced code footer: %q", got)
+		}
+		if stripped, ok := StripInjectedAlertSuffix(got); !ok || stripped != code {
+			t.Fatal("changed code during history cleanup")
+		}
+		if canAppendNotice(got+"  \n") || canAppendNotice(DowngradeNotice) {
+			t.Fatal("duplicated warning")
+		}
+	}
+}
+
+func TestEscapedNoticeHistory(t *testing.T) {
+	for _, prefix := range []string{`\n\n\u26a0\ufe0f`, `\u000A\u000A\u26A0\uFE0F`} {
+		text := `answer` + prefix + ` **已检测到降智**`
+		body := []byte(`{"input":[{"role":"assistant","content":"` + text + `"},{"role":"user","content":"` + text + `"}]}`)
+		clean, ok := StripAlertsFromRequestJSON(body)
+		if !ok || gjson.GetBytes(clean, "input.0.content").String() != "answer" || gjson.GetBytes(clean, "input.1.content").String() != "answer"+downgradeFooter {
+			t.Fatal("incorrectly handled escaped history", string(clean))
+		}
+	}
+}
+
 func FuzzClosingText(f *testing.F) {
 	for _, v := range []string{"正常回复", "hello\nworld", `hello\"🌙`, "😊\\\t\"}", "  abc<>&", "说明\n~~~go\nok\n~~~"} {
 		f.Add(v)
@@ -253,10 +354,10 @@ func FuzzClosingText(f *testing.F) {
 		if !ok {
 			t.Fatal("eligible text not located")
 		}
-		got := p.render(tail.pending, missingFooter, false)
+		got := p.render(tail.pending, downgradeFooter, false)
 		if len(got) != 3 || !gjson.ValidBytes(got[1].data) || !gjson.ValidBytes(got[2].data) ||
-			gjson.GetBytes(got[1].data, "item.content.0.text").String() != original+missingFooter ||
-			gjson.GetBytes(got[2].data, "response.output.0.content.0.text").String() != original+missingFooter ||
+			gjson.GetBytes(got[1].data, "item.content.0.text").String() != original+downgradeFooter ||
+			gjson.GetBytes(got[2].data, "response.output.0.content.0.text").String() != original+downgradeFooter ||
 			!bytes.Contains(got[2].data, []byte(`"sequence_number":101`)) {
 			t.Fatal("inconsistent rendered message")
 		}

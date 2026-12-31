@@ -46,7 +46,7 @@ func runInteractiveWizard() error {
 	}
 	fmt.Printf("\n  Codex 降智检测 v%s\n\n", appVersion)
 	fmt.Printf("  照常使用 Codex 即可，不会额外发送测试题。\n")
-	fmt.Printf("  检测到降智时在回复末尾提醒一次，正常时不打扰。\n\n")
+	fmt.Printf("  降智期间，每条回复末尾都会提醒。正常时不打扰。\n\n")
 	fmt.Printf("  当前连接  %s\n\n", detectedUpstream)
 	fmt.Printf("按回车安装或升级，或输入其他选项\n")
 	fmt.Printf("  [1] 随 Codex 启动（推荐）\n")

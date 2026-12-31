@@ -346,7 +346,8 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	// when injecting is possible; the passive decoder also recognises SSE.
 	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
 	plain := contentType == "" || strings.HasPrefix(contentType, "text/plain")
-	canInline := shouldSniff && !info.structured && (isSSE || plain) && !p.store.InlineAlertsDisabled()
+	media, _, _ := strings.Cut(contentType, ";")
+	canInline := shouldSniff && !info.structured && (isSSE || plain || strings.TrimSpace(media) == "application/json") && !p.store.InlineAlertsDisabled()
 	copyHTTPHeaders(w.Header(), resp.Header, hopByHopHTTPHeaders)
 	if canInline && ce != "" && !strings.EqualFold(ce, "identity") && isSSE && record.Signal == SignalOn {
 		if p.forwardBufferedSSE(w, resp, ce, record) {
@@ -354,17 +355,19 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if canInline {
-		if body, closeFn, ok := prepareSSE(resp, ce, isSSE); ok {
+		body, closeFn, stream, object := prepareSSE(resp, ce, isSSE)
+		if stream {
 			if closeFn != nil {
 				defer closeFn()
 			}
-			for _, k := range []string{"Content-Encoding", "Content-Length", "Content-MD5", "Digest", "ETag"} {
-				w.Header().Del(k)
-			}
+			clearBodyHeaders(w.Header())
 			w.WriteHeader(resp.StatusCode)
 			record.Transport = "http_sse"
 			lineSniffer := &sseLineSniffer{res: sseMetadataResult{Record: record, LooksLikeSSE: true}, onRejection: p.store.observeEffortError}
 			_ = streamHTTPAlertSSE(w, body, lineSniffer, p.store)
+			return
+		}
+		if object && resp.StatusCode == http.StatusOK && p.forwardJSONReply(w, resp, ce, record) {
 			return
 		}
 	}
@@ -436,14 +439,9 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// A clean HTTP EOF alone is not a completed Responses request.
-	if meta.LooksLikeSSE || meta.Failed || streamErr != nil || !meta.TerminalSeen || meta.ToolStep {
-		return
+	if rec, ok := meta.completedJSON(); streamErr == nil && ok {
+		p.store.finishReply(rec, false)
 	}
-	rec := meta.Record
-	rec.ResponseModel = meta.ResponseModel
-	rec.OutputTokens = meta.OutputTokens
-	rec.ReasoningTokens = meta.ReasoningTokens
-	p.store.finishReply(rec, false)
 }
 
 func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {

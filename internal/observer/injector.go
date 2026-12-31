@@ -125,7 +125,7 @@ func finalMessage(resp gjson.Result) (replyText, bool) {
 
 func canAppendNotice(text string) bool {
 	v := strings.TrimSpace(text)
-	if v == "" || json.Valid([]byte(v)) || strings.HasPrefix(v, "\x60\x60\x60") || strings.HasPrefix(v, "~~~") {
+	if v == "" || json.Valid([]byte(v)) || v == DowngradeNotice || strings.HasSuffix(v, "\n"+DowngradeNotice) {
 		return false
 	}
 	// An unterminated Markdown block would absorb the footer as literal code.
@@ -151,7 +151,7 @@ func canAppendNotice(text string) bool {
 
 // Codex renders streamed deltas, but saves output_item.done as its final
 // message. Relays may omit text.done, part.done, or even item.done. Validate
-// every representation before claiming a one-shot notice, then patch them
+// every representation before adding the notice, then patch them
 // consistently. A mismatched or ambiguous tail stays byte-for-byte intact.
 type noticePlan struct {
 	target      replyText

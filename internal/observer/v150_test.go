@@ -86,7 +86,7 @@ func TestPerAccountIsolation_NoCrossContaminationOrFalseRecovery(t *testing.T) {
 		return string(raw)
 	}
 
-	// Account A gets a single missing-signal notice.
+	// Account A gets a notice on its second missing signal.
 	emitSafety.Store(false)
 	_ = sendAs("sk-account-A")
 	advance(time.Minute)
@@ -119,8 +119,8 @@ func TestPerAccountIsolation_NoCrossContaminationOrFalseRecovery(t *testing.T) {
 	emitSafety.Store(true)
 	advance(time.Hour)
 	rawARecovered := sendAs("sk-account-A")
-	if !strings.Contains(rawARecovered, "已恢复正常") || strings.Contains(rawARecovered, "3 天") {
-		t.Fatalf("expected signal recovery without stale duration, got: %s", rawARecovered)
+	if strings.Contains(rawARecovered, "恢复") || strings.Contains(rawARecovered, "降智") {
+		t.Fatalf("expected unmodified reply on recovery, got: %s", rawARecovered)
 	}
 }
 

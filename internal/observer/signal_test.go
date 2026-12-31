@@ -110,7 +110,7 @@ func TestWebSocketSignalOrderAndMissingFrame(t *testing.T) {
 						}
 						if last != "ok" {
 							notices++
-							if i != 1 || cse.verdict != VerdictSignalMissing || last != "ok"+missingFooter {
+							if i == 0 || cse.verdict != VerdictSignalMissing || last != "ok"+downgradeFooter {
 								t.Fatalf("unexpected notice on turn %d: %s", i+1, last)
 							}
 						}
@@ -123,10 +123,14 @@ func TestWebSocketSignalOrderAndMissingFrame(t *testing.T) {
 				t.Fatalf("only recorded %d/%d", len(snap.RecentTurns), cse.count)
 			}
 			lastRec := snap.RecentTurns[cse.count-1]
-			if snap.OverallVerdict != cse.verdict || last != "ok" || lastRec.Signal != cse.want || lastRec.MetadataFrames != len(cse.metadata) {
+			if snap.OverallVerdict != cse.verdict || lastRec.Signal != cse.want || lastRec.MetadataFrames != len(cse.metadata) {
 				t.Fatalf("verdict=%s, last=%q, rec=%+v", snap.OverallVerdict, last, lastRec)
 			}
-			if (cse.verdict == VerdictSignalMissing) != (notices == 1) {
+			expectedNotices := 0
+			if cse.verdict == VerdictSignalMissing {
+				expectedNotices = cse.count - 1
+			}
+			if notices != expectedNotices {
 				t.Fatalf("unexpected number of notices: %d", notices)
 			}
 			if cse.want == SignalOn && snap.FrontierNormalTurns != cse.count {
@@ -274,7 +278,7 @@ func TestLateHeadersFailuresAndStructuredSSE(t *testing.T) {
 	}{
 		{"late_on", req, late(`{"X-Codex-Safety-Buffering-Enabled":true}`), 2, VerdictNormal, ""},
 		{"late_false", req, late(`{"X-Codex-Safety-Buffering-Enabled":false}`), 2, VerdictDisabled, ""},
-		{"late_model", req, late(`{"OpenAI-Model":"gpt-5.6-luna"}`), 2, VerdictModelMismatch, "返回型号低于所选型号"},
+		{"late_model", req, late(`{"OpenAI-Model":"gpt-5.6-luna"}`), 2, VerdictModelMismatch, "已检测到降智"},
 		{"snapshot", req, late(`{"X-OpenAI-Model":"gpt-6.3-astra-2026-12-20"}`), 2, VerdictSignalMissing, "已检测到降智"},
 		{"eof_after_text", req, ok[:strings.Index(ok, "event: response.completed")], 1, VerdictSuspect, ""},
 		{"failed", req, strings.ReplaceAll(ok, "response.completed", "response.failed"), 1, VerdictSuspect, ""},
@@ -496,7 +500,8 @@ func TestDirectTextPlainStreamAndPlainJSON(t *testing.T) {
 		}
 		w := httptest.NewRecorder()
 		p.ServeHTTP(w, req)
-		if strings.Contains(w.Body.String(), "已检测到降智") != (i == 1) || (i > 1 && w.Body.String() != rawJSON) {
+		if strings.Contains(w.Body.String(), "已检测到降智") != (i == 1 || i == 3) || (i == 2 && w.Body.String() != rawJSON) ||
+			(i == 3 && gjson.GetBytes(w.Body.Bytes(), "output.0.content.0.text").String() != "OK"+downgradeFooter) {
 			t.Fatalf("incorrect text/plain handling at %d: %s", i, w.Body.String())
 		}
 	}
@@ -581,11 +586,11 @@ func TestWebSocketRelayHandshakeTurnStateDetectsMissingSignal(t *testing.T) {
 	if out := runTurn(false); !strings.Contains(out, "已检测到降智") {
 		t.Fatalf("turn 2 expected missing-signal alert, got %q (snap=%+v)", out, s.Snapshot())
 	}
-	// Neither continued absence nor recovery should add more text by default.
+	// Repeated misses alert on every reply. Normal replies immediately go quiet.
 	for i, on := range []bool{false, true, true, false, false} {
 		want := "hello"
-		if i == 4 {
-			want += missingFooter
+		if i == 0 || i == 4 {
+			want += downgradeFooter
 		}
 		if out := runTurn(on); out != want {
 			t.Fatalf("on=%t got %q, want %q", on, out, want)
@@ -652,12 +657,12 @@ func TestCommentaryPlusFinalAnswerAndWebSearchObserved(t *testing.T) {
 	if gotC := gjson.Get(completedData, "response.output.1.content.0.text").String(); gotC != "checking..." {
 		t.Fatalf("commentary output altered: %q", gotC)
 	}
-	if gotF := gjson.Get(completedData, "response.output.2.content.0.text").String(); !strings.Contains(gotF, "Final answer\n\n> ⚠️ **已检测到降智**") {
+	if gotF := gjson.Get(completedData, "response.output.2.content.0.text").String(); gotF != "Final answer\n\n⚠️ **已检测到降智**" {
 		t.Fatalf("final_answer must receive inline alert, got: %q", gotF)
 	}
 }
 
-func TestRecoveryAlertNotSwallowedByCodeBlockTurn(t *testing.T) {
+func TestRecoveryStaysSilentAfterCodeBlockTurn(t *testing.T) {
 	s, _ := NewStateStore("", "", "")
 	s.SetAlertPolicy(false)
 	advance := useTestClock(s, time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC))
@@ -669,23 +674,18 @@ func TestRecoveryAlertNotSwallowedByCodeBlockTurn(t *testing.T) {
 		t.Fatalf("expected AlertMissing on 2nd miss, got %+v", inj)
 	}
 
-	// First recovered turn is a fenced code block (canNotify=false) -> must NOT swallow recovery notice.
+	// A normal code block must not schedule a message on the next prose reply.
 	ok := TurnRecord{Upstream: "chatgpt.com", RequestedModel: "gpt-6.3-astra", Transport: "websocket", MetadataObserved: true, SafetyBufferingEnabled: true, Signal: SignalOn}
 	advance(time.Minute)
 	if inj := s.finishReply(ok, false); inj != nil {
 		t.Fatalf("expected nil injector when canNotify=false")
 	}
 
-	// Next prose turn (canNotify=true) MUST deliver AlertRecovered!
-	advance(time.Minute)
-	inj := s.finishReply(ok, true)
-	if inj == nil || inj.kind != AlertRecovered {
-		t.Fatalf("expected deferred AlertRecovered on next prose turn, got %+v", inj)
-	}
-	// Subsequent normal turn must NOT repeat AlertRecovered.
-	advance(time.Minute)
-	if inj2 := s.finishReply(ok, true); inj2 != nil {
-		t.Fatalf("unexpected duplicate recovery alert: %+v", inj2)
+	for range 3 {
+		advance(time.Minute)
+		if n := s.finishReply(ok, true); n != nil {
+			t.Fatalf("unexpected recovery notice: %+v", n)
+		}
 	}
 }
 
@@ -711,7 +711,7 @@ func TestCompressedSSELateMetadataTriggersInlineAlert(t *testing.T) {
 	if got := s.Snapshot(); got.OverallVerdict != VerdictModelMismatch {
 		t.Fatalf("expected model_mismatch, got %+v", got)
 	}
-	if !strings.Contains(w.Body.String(), "返回型号低于所选型号") {
+	if !strings.Contains(w.Body.String(), "已检测到降智") {
 		t.Fatalf("expected inline alert on compressed SSE stream, got: %s", w.Body.String())
 	}
 }

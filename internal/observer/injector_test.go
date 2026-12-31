@@ -80,7 +80,7 @@ func assertMonotonicSSE(t *testing.T, rawSSE string) []string {
 	return deltas
 }
 
-func TestInlineAlert_HTTPFullLifecycle_SkipToolsThrottleAndRecover(t *testing.T) {
+func TestInlineAlert_HTTPFullLifecycle_SkipToolsRepeatAndRecover(t *testing.T) {
 	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 
 	var emitSafety atomic.Bool
@@ -101,7 +101,6 @@ func TestInlineAlert_HTTPFullLifecycle_SkipToolsThrottleAndRecover(t *testing.T)
 
 	store, _ := NewStateStore(filepath.Join(t.TempDir(), "inline_http.json"), "127.0.0.1:0", upstream.URL+"/v1")
 	t.Cleanup(func() { _ = store.Close() })
-	store.SetAlertPolicy(false) // opt into repeating and recovery notices
 	advance := useTestClock(store, t0)
 	proxy, _ := NewProxy(upstream.URL+"/v1", store)
 	front := httptest.NewServer(proxy)
@@ -145,17 +144,17 @@ func TestInlineAlert_HTTPFullLifecycle_SkipToolsThrottleAndRecover(t *testing.T)
 	rawAlert := call()
 	deltas := assertMonotonicSSE(t, rawAlert)
 	joined := strings.Join(deltas, "")
-	if !strings.Contains(joined, "Hello world") || !strings.Contains(joined, "已检测到降智") {
+	if joined != "Hello world\n\n⚠️ **已检测到降智**" {
 		t.Fatalf("expected inline downgrade alert appended to final text, got deltas=%q", joined)
 	}
 	if !strings.Contains(rawAlert, "response.completed") {
 		t.Fatalf("missing response.completed")
 	}
 
-	// Repeated misses show the compact 1-line ongoing red footer until recovered.
+	// Continuing downgrades always carry the same text, with no timer.
 	advance(5 * time.Minute)
-	if got := strings.Join(assertMonotonicSSE(t, call()), ""); !strings.Contains(got, "降智已持续 7 分钟") {
-		t.Fatalf("expected compact ongoing red footer on later miss turn, got: %q", got)
+	if got := strings.Join(assertMonotonicSSE(t, call()), ""); got != joined {
+		t.Fatalf("expected identical footer on later miss turn, got: %q", got)
 	}
 
 	// After expiry we need two fresh observations.
@@ -171,8 +170,8 @@ func TestInlineAlert_HTTPFullLifecycle_SkipToolsThrottleAndRecover(t *testing.T)
 	advance(time.Hour)
 	rawRecover := call()
 	deltasRec := assertMonotonicSSE(t, rawRecover)
-	if !strings.Contains(strings.Join(deltasRec, ""), "已恢复正常") {
-		t.Fatalf("expected recovery celebration alert, got %q", strings.Join(deltasRec, ""))
+	if rawRecover != rawNormal || strings.Join(deltasRec, "") != "Hello world" {
+		t.Fatalf("expected unmodified recovery reply, got %q", strings.Join(deltasRec, ""))
 	}
 
 	// 8. Subsequent normal turn -> back to 100% silent invisible mode!

@@ -1,7 +1,7 @@
 {
   "name": "codex-downgrade-watch",
-  "version": "1.7.2",
-  "description": "自动检测降智，在 Codex 回复末尾提醒一次，正常时不打扰。",
+  "version": "1.7.3",
+  "description": "自动检测降智，降智期间每条 Codex 回复末尾都会提醒。正常时不打扰。",
   "author": {
     "name": "SongZcode",
     "url": "https://github.com/SongZcode"
@@ -23,7 +23,7 @@
     "logoDark": "./assets/logo.svg",
     "displayName": "Codex 降智检测",
     "shortDescription": "降智时直接提醒，正常时不打扰",
-    "longDescription": "照常使用 Codex。检测到降智时，在回复末尾直接提醒。同一次降智只提醒一次，不额外调用模型。",
+    "longDescription": "照常使用 Codex。降智期间，每条回复末尾都会显示「⚠️ 已检测到降智」。恢复正常就停止提醒，不额外调用模型。",
     "developerName": "SongZcode",
     "category": "Developer Tools",
     "capabilities": [

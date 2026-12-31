@@ -535,7 +535,7 @@ func runStatus(args []string) error {
 			return fmt.Errorf("读取历史记录失败，原文件未改动: %w", err)
 		}
 		snap = &observer.StateSnapshot{ListenAddr: cfg.ListenAddr, UpstreamURL: cfg.UpstreamURL,
-			ChangesOnly: true, OverallVerdict: observer.VerdictNoData, OverallSummary: "等待下一次正常对话。", RecentTurns: []observer.TurnRecord{}}
+			OverallVerdict: observer.VerdictNoData, OverallSummary: "等待下一次正常对话。", RecentTurns: []observer.TurnRecord{}}
 	}
 
 	if *asJSON {
@@ -604,7 +604,7 @@ func runStatus(args []string) error {
 	if snap.StorageIssue != "" {
 		fmt.Println("  注意：" + snap.StorageIssue)
 	}
-	if snap.InlineAlertsDisabled || !snap.ChangesOnly {
+	if snap.InlineAlertsDisabled || snap.ChangesOnly {
 		printPolicy(snap)
 	}
 	if snap.RecoveredAt != "" && snap.OverallVerdict == observer.VerdictNormal {
@@ -663,7 +663,7 @@ func runAlerts(args []string) error {
 	if action == "status" {
 		snap, _, err := loadLocalStatus(cfg)
 		if os.IsNotExist(err) {
-			fmt.Println("默认仅在检测到降智时提醒一次，正常回复保持原样。")
+			fmt.Println("默认在降智期间的每条回复末尾提醒，正常时不打扰。")
 			return nil
 		}
 		if err != nil {
@@ -1061,7 +1061,7 @@ func runInstall(args []string) error {
 	if *noRoute {
 		fmt.Println("保留了原有连接设置，请确认对话已接入本机插件。")
 	} else {
-		fmt.Println("检测到降智时默认在对话里提醒一次，正常时不打扰。")
+		fmt.Println("降智期间，每条回复末尾都会提醒。正常时不打扰。")
 	}
 
 	if newWatchCfg.RouteMode == autoRouteMode {

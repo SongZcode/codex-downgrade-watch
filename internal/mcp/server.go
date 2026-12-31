@@ -12,7 +12,7 @@ import (
 	"codex-downgrade-watch/internal/observer"
 )
 
-const ServerVersion = "1.7.2"
+const ServerVersion = "1.7.3"
 
 // Server implements a minimal zero-tool MCP stdio lifecycle host so Codex
 // Desktop / CLI natively launches and supervises the passive observer proxy

@@ -85,8 +85,8 @@ func printPolicy(snap *observer.StateSnapshot) {
 	case snap.InlineAlertsDisabled:
 		fmt.Println("对话内提醒已静音，仍会记录信号。")
 	case snap.ChangesOnly:
-		fmt.Println("同一次降智只在对话中提醒一次，正常和恢复时保持安静。")
+		fmt.Println("已选择仅首次提醒。正常时不打扰。")
 	default:
-		fmt.Println("持续提醒已开启，连续缺失期间显示持续时间。")
+		fmt.Println("降智期间，每条回复末尾都会显示「⚠️ 已检测到降智」。正常时不提醒。")
 	}
 }

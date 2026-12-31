@@ -245,29 +245,43 @@ func (s *sseLineSniffer) Write(p []byte) (int, error) {
 
 func (s *sseLineSniffer) Finish() sseMetadataResult {
 	if !s.res.LooksLikeSSE && s.jsonFallback.Len() > 0 {
-		raw := s.jsonFallback.Bytes()
-		if gjson.ValidBytes(raw) {
-			if !successfulStatus(gjson.GetBytes(raw, "status").String()) {
-				s.res.Failed = true
-			}
-			s.res.ToolStep = hasToolStep(gjson.ParseBytes(raw))
-			if h := gjson.GetBytes(raw, "headers"); h.IsObject() {
-				s.res.Record.absorbHeaders(h)
-			}
-			if gjson.GetBytes(raw, "error").Exists() && gjson.GetBytes(raw, "error").Type != gjson.Null {
-				s.res.Failed = true
-			}
-			if m := strings.TrimSpace(gjson.GetBytes(raw, "model").String()); m != "" {
-				s.res.ResponseModel = m
-			}
-			s.res.OutputTokens = int(gjson.GetBytes(raw, "usage.output_tokens").Int())
-			s.res.ReasoningTokens = int(gjson.GetBytes(raw, "usage.output_tokens_details.reasoning_tokens").Int())
-			if s.res.ResponseModel != "" || gjson.GetBytes(raw, "id").String() != "" {
-				s.res.TerminalSeen = true
-			}
-		}
+		s.res.observeJSON(s.jsonFallback.Bytes())
 	}
 	return s.res
+}
+
+// Both the read-only path and ordinary non-streaming replies use the same
+// completion, tool-step and metadata checks.
+func (m *sseMetadataResult) observeJSON(raw []byte) {
+	if gjson.ValidBytes(raw) {
+		if !successfulStatus(gjson.GetBytes(raw, "status").String()) {
+			m.Failed = true
+		}
+		m.ToolStep = hasToolStep(gjson.ParseBytes(raw))
+		if h := gjson.GetBytes(raw, "headers"); h.IsObject() {
+			m.Record.absorbHeaders(h)
+		}
+		if gjson.GetBytes(raw, "error").Exists() && gjson.GetBytes(raw, "error").Type != gjson.Null {
+			m.Failed = true
+		}
+		if model := strings.TrimSpace(gjson.GetBytes(raw, "model").String()); model != "" {
+			m.ResponseModel = model
+		}
+		m.OutputTokens = int(gjson.GetBytes(raw, "usage.output_tokens").Int())
+		m.ReasoningTokens = int(gjson.GetBytes(raw, "usage.output_tokens_details.reasoning_tokens").Int())
+		if m.ResponseModel != "" || gjson.GetBytes(raw, "id").String() != "" {
+			m.TerminalSeen = true
+		}
+	}
+}
+
+func (m *sseMetadataResult) completedJSON() (TurnRecord, bool) {
+	if m.LooksLikeSSE || m.Failed || !m.TerminalSeen || m.ToolStep {
+		return TurnRecord{}, false
+	}
+	rec := m.Record
+	rec.ResponseModel, rec.OutputTokens, rec.ReasoningTokens = m.ResponseModel, m.OutputTokens, m.ReasoningTokens
+	return rec, true
 }
 
 // responseStreamSniffer wraps sseLineSniffer with optional streaming

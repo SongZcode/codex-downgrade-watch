@@ -122,22 +122,22 @@ func TestDamagedStateIsNotOverwritten(t *testing.T) {
 	}
 }
 
-func TestRepeatedMissingChangesOnlyAndRecovery(t *testing.T) {
+func TestRepeatedMissingEveryReplyAndSilentRecovery(t *testing.T) {
 	s, _ := NewStateStore("", "", "")
 	r := benchmarkRecord(1)
 	r.Signal = SignalMissing
 	r.SignalValues = 0
-	if !s.Snapshot().ChangesOnly {
-		t.Fatal("new install must default to quiet mode")
+	if s.Snapshot().ChangesOnly {
+		t.Fatal("new install must alert on every downgraded reply")
 	}
-	for i := 0; i < 8; i++ {
+	for i := 0; i < 11; i++ {
 		got := s.finishReply(r, true)
-		if (got != nil) != (i == 1) {
+		if (got != nil) != (i >= 1) || (got != nil && got.text != "\n\n⚠️ **已检测到降智**") {
 			t.Fatalf("unexpected notice at %d", i)
 		}
 	}
 	r.Signal = SignalOn
-	if got := s.finishReply(r, true); got != nil || s.Snapshot().PendingRecoveryNotice {
+	if got := s.finishReply(r, true); got != nil {
 		t.Fatal("default recovery must be silent")
 	}
 	if s.finishReply(r, true) != nil {

@@ -24,7 +24,7 @@ func (s *StateStore) hidePreviousRouteLocked() {
 	v := &s.snapshot
 	v.OverallVerdict, v.OverallSummary = VerdictNoData, "等待当前连接的新回复。"
 	v.LastCheckedAt, v.LastModel, v.EffortIssue = "", "", ""
-	v.Stale, v.Retesting, v.PendingRecoveryNotice = false, false, false
+	v.Stale, v.Retesting = false, false
 	v.LastNormalAt, v.LastMissingAt, v.RecoveredAt, v.LastAlertedAt = "", "", "", ""
 	v.LastAlertKind, v.SignalMissingSince, v.LastSignalMissingSince = AlertNone, "", ""
 	v.PlanType, v.Quota5hPercent, v.Quota7dPercent = "", "", ""
@@ -38,7 +38,6 @@ func resetWindow(a *AccountState) {
 		a.RecentTurns[n-1].ResetAfter = true
 	}
 	a.LastAlertKind, a.LastAlertedAt, a.SignalMissingSince = AlertNone, "", ""
-	a.PendingRecoveryNotice = false
 	a.ConsecutiveMisses = 0
 }
 

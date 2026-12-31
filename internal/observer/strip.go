@@ -31,11 +31,14 @@ var alertBlockPrefixes = []string{
 	"\n\n> ⚠️ *刚才这轮疑似命中了中转池里的降智号",
 }
 
-// Only strip exact notices, including those in conversations started before v1.7.2.
+// Only strip exact notices, including those in conversations started before v1.7.3.
 // Legacy text is input-only. It must never be used to compose a new alert.
 var alertSuffixes = [...]string{
-	missingFooter, mismatchFooter, recoveredFooter,
+	downgradeFooter,
 	simMissingFooter, simStillFooter, simRecoveredFooter,
+	"\n\n> ⚠️ **已检测到降智** · 连续两轮异常。",
+	"\n\n> ⚠️ **已检测到降智** · 返回型号低于所选型号。",
+	"\n\n> ✅ **已恢复正常**",
 	"\n\n> ⚠️ **疑似降智** · 已连续两轮检测到异常。",
 	"\n\n> ⚠️ **疑似降智** · 返回的模型可能低于所选型号。",
 	"\n\n> ✅ **暂未发现降智** · 本轮已恢复正常。",
@@ -44,19 +47,17 @@ var alertSuffixes = [...]string{
 	"\n\n> ✅ **暂未发现降智（演练）** · 这只是提醒预览。",
 }
 
-// Every supported footer has a quoted line. Go's encoder escapes '>' and
-// some clients escape all Unicode, so look for both spellings.
+// New notices are plain Markdown. Older versions used quoted lines. JSON
+// encoders may escape the warning sign, line breaks or the quote marker.
 func mayContainInjectedAlert(raw []byte) bool {
 	if bytes.IndexByte(raw, '\\') < 0 {
 		return false
 	}
-	if bytes.Contains(raw, []byte("u003")) {
+	if bytes.Contains(raw, []byte(`\n\n⚠`)) || bytes.Contains(raw, []byte(`\n\n>`)) || bytes.Contains(raw, []byte(`---\n>`)) {
 		return true
 	}
-	if bytes.IndexByte(raw, '>') < 0 {
-		return false
-	}
-	return bytes.Contains(raw, []byte(`\n\n>`)) || bytes.Contains(raw, []byte(`---\n>`)) || bytes.Contains(raw, []byte("u000"))
+	return bytes.Contains(raw, []byte(`\u26a0`)) || bytes.Contains(raw, []byte(`\u26A0`)) ||
+		bytes.Contains(raw, []byte(`\u003`)) || bytes.Contains(raw, []byte(`\u000`))
 }
 
 // StripInjectedAlertSuffix removes any trailing codex-downgrade-watch inline

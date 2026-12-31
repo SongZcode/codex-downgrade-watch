@@ -36,7 +36,7 @@ func TestOutcomeAndConversationAgree(t *testing.T) {
 		}
 	}
 	n := s.finishReply(r, true)
-	if n == nil || n.text != missingFooter {
+	if n == nil || n.text != downgradeFooter {
 		t.Fatal("missing notice")
 	}
 	assert("已检测到降智")
@@ -47,7 +47,7 @@ func TestOutcomeAndConversationAgree(t *testing.T) {
 	}
 	assert("检测数据不足")
 	r.ResponseModel = "gpt-5.6"
-	if n := s.finishReply(r, true); n == nil || n.text != mismatchFooter {
+	if n := s.finishReply(r, true); n == nil || n.text != downgradeFooter {
 		t.Fatal("lower model missing")
 	}
 	assert("已检测到降智")
@@ -78,13 +78,13 @@ func TestRelayLowerModelResultAndNotice(t *testing.T) {
 		}
 	}
 	check("waiting", "暂无检测数据")
-	const notice = "\n\n> ⚠️ **已检测到降智** · 返回型号低于所选型号。"
+	const notice = "\n\n⚠️ **已检测到降智**"
 	if got := s.finishReply(r, true); got == nil || got.text != notice {
 		t.Fatalf("unexpected notice: %+v", got)
 	}
 	check("downgraded", "已检测到降智")
-	if got := s.finishReply(r, true); got != nil {
-		t.Fatal("repeated the same warning")
+	if got := s.finishReply(r, true); got == nil || got.text != notice {
+		t.Fatal("missing exact footer on repeated lower model")
 	}
 	r.ResponseModel = r.RequestedModel
 	r.Signal = SignalOn
@@ -125,7 +125,7 @@ func TestSmallWindowContainsOnlyResultAndReminderToggle(t *testing.T) {
 			}
 		}
 	}
-	for _, footer := range []string{missingFooter, mismatchFooter, recoveredFooter, simMissingFooter, simStillFooter, simRecoveredFooter} {
+	for _, footer := range []string{downgradeFooter, simMissingFooter, simStillFooter, simRecoveredFooter} {
 		if strings.Count(footer, "\n") != 2 || strings.Contains(footer, "安全缓冲") || strings.Contains(footer, "信号") {
 			t.Fatal("inline notice should be one plain sentence", footer)
 		}

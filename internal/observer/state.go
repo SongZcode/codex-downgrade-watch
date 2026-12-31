@@ -52,7 +52,6 @@ const (
 	AlertMissing       AlertKind = "signal_missing"
 	AlertStillMissing  AlertKind = "signal_still_missing"
 	AlertModelMismatch AlertKind = "model_mismatch"
-	AlertRecovered     AlertKind = "recovered"
 
 	AlertSimulated AlertKind = "simulated"
 )
@@ -118,7 +117,6 @@ type AccountState struct {
 	LastSignalMissingSince  string    `json:"last_signal_missing_since,omitempty"`
 	LastAlertedAt           string    `json:"last_alerted_at,omitempty"`
 	LastAlertKind           AlertKind `json:"last_alert_kind,omitempty"`
-	PendingRecoveryNotice   bool      `json:"pending_recovery_notice,omitempty"`
 	Retesting               bool      `json:"retesting,omitempty"`
 	RetestRequestedAt       string    `json:"retest_requested_at,omitempty"`
 
@@ -161,7 +159,6 @@ type StateSnapshot struct {
 	LastSignalMissingSince  string    `json:"last_signal_missing_since,omitempty"`
 	LastAlertedAt           string    `json:"last_alerted_at,omitempty"`
 	LastAlertKind           AlertKind `json:"last_alert_kind,omitempty"`
-	PendingRecoveryNotice   bool      `json:"pending_recovery_notice,omitempty"`
 	Retesting               bool      `json:"retesting,omitempty"`
 	RetestRequestedAt       string    `json:"retest_requested_at,omitempty"`
 	PendingSimulation       string    `json:"pending_simulation,omitempty"` // "", "downgraded", "still", "recovered"
@@ -349,7 +346,7 @@ func NewStateStore(path, listenAddr, upstreamURL string) (*StateStore, error) {
 			AccountCount:          1,
 			OverallVerdict:        VerdictNoData,
 			OverallSummary:        "等待下一次正常对话。检测不会额外发送模型请求。",
-			ChangesOnly:           true,
+			ChangesOnly:           false,
 			LearnedFrontierModels: map[string]bool{},
 			Accounts:              map[string]*AccountState{},
 			RecentTurns:           []TurnRecord{},
@@ -383,7 +380,6 @@ func NewStateStore(path, listenAddr, upstreamURL string) (*StateStore, error) {
 				}
 			}
 		}
-		s.clearQuietRecoveryLocked()
 		s.recomputeAllAccountsLocked()
 		s.syncTopLevelFromActiveLocked()
 	} else {
@@ -570,34 +566,6 @@ func (s *StateStore) InlineAlertsDisabled() bool {
 	return s.snapshot.InlineAlertsDisabled
 }
 
-func formatElapsedZH(sinceISO string, now time.Time) string {
-	t, err := time.Parse(time.RFC3339, strings.TrimSpace(sinceISO))
-	if err != nil {
-		return "不足 1 分钟"
-	}
-	d := now.Sub(t)
-	if d < time.Minute {
-		return "不足 1 分钟"
-	}
-	if d < time.Hour {
-		return fmt.Sprintf("%d 分钟", int(d/time.Minute))
-	}
-	if d < 24*time.Hour {
-		h := int(d / time.Hour)
-		m := int((d % time.Hour) / time.Minute)
-		if m > 0 {
-			return fmt.Sprintf("%d 小时 %d 分钟", h, m)
-		}
-		return fmt.Sprintf("%d 小时", h)
-	}
-	days := int(d / (24 * time.Hour))
-	hours := int((d % (24 * time.Hour)) / time.Hour)
-	if hours > 0 {
-		return fmt.Sprintf("%d 天 %d 小时", days, hours)
-	}
-	return fmt.Sprintf("%d 天", days)
-}
-
 // SetInlineAlertsEnabled toggles whether inline alerts are appended to Codex replies.
 func (s *StateStore) SetInlineAlertsEnabled(enabled bool) StateSnapshot {
 	return s.setAlertPolicy(enabled, nil)
@@ -610,24 +578,12 @@ func (s *StateStore) setAlertPolicy(enabled bool, changesOnly *bool) StateSnapsh
 		s.snapshot.ChangesOnly = *changesOnly
 	}
 	s.snapshot.InlineAlertsDisabled = !enabled
-	s.clearQuietRecoveryLocked()
 	if !enabled {
 		s.snapshot.PendingSimulation = ""
 	}
 	s.snapshot.UpdatedAt = s.now().Format(time.RFC3339)
 	_ = s.persistLocked()
 	return s.cloneLocked()
-}
-
-func (s *StateStore) clearQuietRecoveryLocked() {
-	if s.snapshot.InlineAlertsDisabled || s.snapshot.ChangesOnly {
-		s.snapshot.PendingRecoveryNotice = false
-		for _, a := range s.snapshot.Accounts {
-			if a != nil {
-				a.PendingRecoveryNotice = false
-			}
-		}
-	}
 }
 
 // SetAlertPolicy enables notices and chooses whether to repeat ongoing ones.
@@ -712,10 +668,11 @@ func (s *StateStore) peekAlert(rec TurnRecord) (AlertKind, string) {
 	return s.peekAlertLocked(rec)
 }
 
+// DowngradeNotice is shared by all downgrade causes. Keep the reason and
+// duration in diagnostics so each reply ends with the same single line.
 const (
-	missingFooter      = "\n\n> ⚠️ **" + titleDowngraded + "** · 连续两轮异常。"
-	mismatchFooter     = "\n\n> ⚠️ **" + titleDowngraded + "** · 返回型号低于所选型号。"
-	recoveredFooter    = "\n\n> ✅ **已恢复正常**"
+	DowngradeNotice    = "⚠️ **" + titleDowngraded + "**"
+	downgradeFooter    = "\n\n" + DowngradeNotice
 	simMissingFooter   = "\n\n> ⚠️ **" + titleDowngraded + "（演练）**"
 	simStillFooter     = "\n\n> ⚠️ **降智持续中（演练）**"
 	simRecoveredFooter = "\n\n> ✅ **已恢复正常（演练）**"
@@ -744,30 +701,20 @@ func (s *StateStore) peekAlertLocked(rec TurnRecord) (AlertKind, string) {
 	case "recovered":
 		return AlertSimulated, simRecoveredFooter
 	}
-	prev := lastEvaluation(acct)
-	same := sameWindow(prev, rec, s.now())
+	same := sameWindow(lastEvaluation(acct), rec, s.now())
 	switch rec.Verdict {
-	case VerdictNormal:
-		if !s.snapshot.ChangesOnly && same && (acct.LastAlertKind == AlertMissing || acct.PendingRecoveryNotice) {
-			return AlertRecovered, recoveredFooter
-		}
 	case VerdictModelMismatch:
-		if rec.lowerReportedModel() && (!same || acct.LastAlertKind != AlertModelMismatch) {
-			return AlertModelMismatch, mismatchFooter
+		if rec.lowerReportedModel() && (!s.snapshot.ChangesOnly || !same || acct.LastAlertKind != AlertModelMismatch) {
+			return AlertModelMismatch, downgradeFooter
 		}
 	case VerdictSuspect:
 		if same && acct.ConsecutiveMisses >= 1 {
 			if acct.LastAlertKind != AlertMissing {
-				return AlertMissing, missingFooter
+				return AlertMissing, downgradeFooter
 			}
-			if s.snapshot.ChangesOnly {
-				return AlertNone, ""
+			if !s.snapshot.ChangesOnly {
+				return AlertStillMissing, downgradeFooter
 			}
-			since := acct.SignalMissingSince
-			if since == "" && prev != nil {
-				since = prev.Timestamp
-			}
-			return AlertStillMissing, fmt.Sprintf("\n\n> ⚠️ *降智已持续 %s。*", formatElapsedZH(since, s.now()))
 		}
 	}
 	return AlertNone, ""
@@ -782,7 +729,7 @@ func (s *StateStore) Record(rec TurnRecord) StateSnapshot {
 
 // The common path commits without parsing any final answer text. If a
 // notice is due, inspect the bounded tail outside the lock, then recheck
-// under the lock in finishReply in case another reply already showed it.
+// under the lock in finishReply in case this turn was retried or muted.
 func (s *StateStore) recordIfSilent(rec TurnRecord) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -794,7 +741,7 @@ func (s *StateStore) recordIfSilent(rec TurnRecord) bool {
 }
 
 // Commit the notice and the completed observation together. Concurrent replies
-// cannot claim the same one-shot notice. No network I/O runs under this lock.
+// with the same turn ID cannot both claim a notice. No network I/O runs under this lock.
 func (s *StateStore) finishReply(rec TurnRecord, canNotify bool) *turnAlertInjector {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -848,10 +795,6 @@ func (s *StateStore) applyRecordLocked(acct *AccountState, prev *TurnRecord, sam
 			same = false
 		}
 		acct.EffortIssue = ""
-		// Preserve pending recovery notice if the first recovered reply could not
-		// carry an inline banner (e.g., JSON or fenced code block) so the very next
-		// normal prose reply still notifies the user of recovery.
-		hadActiveMissingAlert := !s.snapshot.ChangesOnly && !s.snapshot.InlineAlertsDisabled && same && (acct.LastAlertKind == AlertMissing || acct.PendingRecoveryNotice)
 		// Retain an alert only while its exact condition is uninterrupted.
 		continuing := (rec.Verdict == VerdictSignalMissing && acct.LastAlertKind == AlertMissing) ||
 			(rec.Verdict == VerdictModelMismatch && acct.LastAlertKind == AlertModelMismatch && rec.lowerReportedModel())
@@ -860,14 +803,10 @@ func (s *StateStore) applyRecordLocked(acct *AccountState, prev *TurnRecord, sam
 		}
 		if !same || rec.Verdict != VerdictNormal {
 			acct.RecoveredAt, acct.LastSignalMissingSince = "", ""
-			acct.PendingRecoveryNotice = false
 		}
 		if rec.Verdict == VerdictNormal {
 			if same && acct.SignalMissingSince != "" {
 				acct.LastSignalMissingSince, acct.RecoveredAt = acct.SignalMissingSince, rec.Timestamp
-			}
-			if hadActiveMissingAlert && rec.AlertKind != AlertRecovered {
-				acct.PendingRecoveryNotice = true
 			}
 			s.learnFrontierModelLocked(firstNonEmpty(rec.RequestedModel, rec.ResponseModel))
 		}
@@ -882,8 +821,6 @@ func (s *StateStore) applyRecordLocked(acct *AccountState, prev *TurnRecord, sam
 	switch rec.AlertKind {
 	case AlertSimulated:
 		s.snapshot.PendingSimulation = ""
-	case AlertRecovered:
-		acct.PendingRecoveryNotice = false
 	case AlertMissing, AlertModelMismatch:
 		acct.LastAlertedAt = rec.Timestamp
 		acct.LastAlertKind = rec.AlertKind
@@ -926,7 +863,6 @@ func (s *StateStore) retestAccount(key string) (StateSnapshot, bool) {
 	}
 	acct.LastAlertedAt = ""
 	acct.LastAlertKind = AlertNone
-	acct.PendingRecoveryNotice = false
 	acct.SignalMissingSince, acct.LastSignalMissingSince, acct.RecoveredAt = "", "", ""
 	acct.EffortIssue = ""
 	acct.Retesting = true
@@ -1007,7 +943,6 @@ func (s *StateStore) syncTopLevelFromActiveLocked() {
 	s.snapshot.LastSignalMissingSince = acct.LastSignalMissingSince
 	s.snapshot.LastAlertedAt = acct.LastAlertedAt
 	s.snapshot.LastAlertKind = acct.LastAlertKind
-	s.snapshot.PendingRecoveryNotice = acct.PendingRecoveryNotice
 	s.snapshot.Retesting = acct.Retesting
 	s.snapshot.RetestRequestedAt = acct.RetestRequestedAt
 
