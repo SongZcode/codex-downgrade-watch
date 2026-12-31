@@ -26,13 +26,13 @@ svg { width:19px; height:19px; fill:none; stroke:currentColor; stroke-width:1.8;
 [aria-pressed=false] .slash { display:block; filter:drop-shadow(0 -2px 0 var(--surface)) }
 section { --tone:var(--neutral); text-align:center; padding:40px 16px 58px }
 [data-state=normal] { --tone:var(--good) }
-[data-state=suspected] { --tone:var(--warning) }
+[data-state=downgraded] { --tone:var(--warning) }
 .mark { width:78px; height:78px; margin:auto; display:grid; place-items:center; border-radius:50%;
   color:var(--tone); background:color-mix(in srgb,var(--tone) 11%,transparent);
   box-shadow:0 0 0 10px color-mix(in srgb,var(--tone) 5%,transparent) }
 .mark svg { width:46px; height:46px; stroke-width:3.4 }
 .mark path { display:none }
-[data-state=normal] .check, [data-state=suspected] .warn, [data-state=unknown] .question,
+[data-state=normal] .check, [data-state=downgraded] .warn, [data-state=unknown] .question,
 [data-state=offline] .question, [data-state=waiting] .dots { display:block }
 h1 { margin:26px 0 6px; font-size:clamp(26px,7vw,30px); line-height:1.4; font-weight:650; letter-spacing:.015em }
 p { font-variant-numeric:tabular-nums; margin:0; min-height:21px; color:var(--muted) }

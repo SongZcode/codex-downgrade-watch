@@ -98,7 +98,7 @@ func writePluginBundle(rootDir, absBin, absHome, ver string) error {
 	pluginManifest := map[string]any{
 		"name":        pluginName,
 		"version":     ver,
-		"description": "疑似降智时在 Codex 回复末尾提醒一次，正常时不打扰。",
+		"description": "自动检测降智，在 Codex 回复末尾提醒一次，正常时不打扰。",
 		"author": map[string]any{
 			"name": "SongZcode",
 			"url":  "https://github.com/SongZcode",
@@ -112,8 +112,8 @@ func writePluginBundle(rootDir, absBin, absHome, ver string) error {
 			"logo":             "./assets/logo.svg",
 			"logoDark":         "./assets/logo.svg",
 			"displayName":      "Codex 降智检测",
-			"shortDescription": "异常时在对话末尾提醒一次，正常时保持安静",
-			"longDescription":  "照常使用 Codex 即可。疑似降智时会在对话中提醒一次，无需打开窗口，也不会自动发送测试题。",
+			"shortDescription": "降智时直接提醒，正常时不打扰",
+			"longDescription":  "照常使用 Codex。检测到降智时，在回复末尾直接提醒。同一次降智只提醒一次，不额外调用模型。",
 			"developerName":    "SongZcode",
 			"category":         "Developer Tools",
 			"capabilities":     []string{"Read"},

@@ -45,7 +45,7 @@ async function refresh(toggle = false) {
     if (!r.ok) throw Error();
     const s = await r.json();
     if (pending !== request) return;
-    if (!['normal','suspected','unknown','waiting'].includes(s.state) || !s.title) throw Error();
+    if (!['normal','downgraded','unknown','waiting'].includes(s.state) || !s.title) throw Error();
     tag = r.headers.get('ETag') || '';
     muted = s.inline_alerts_disabled;
     bell.setAttribute('aria-pressed',String(!muted));
@@ -57,7 +57,7 @@ async function refresh(toggle = false) {
     if (pending !== request) return;
     tag = '';
     bell.disabled = true;
-    show('offline','暂时无法判断','未连接到本机插件');
+    show('offline','检测服务未连接','请启动本机插件');
     if (toggle) feedback('未能确认提醒设置');
   } finally {
     clearTimeout(timeout);

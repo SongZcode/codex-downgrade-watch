@@ -1,14 +1,14 @@
 # Codex 降智检测
 
-照常使用 Codex。发现可疑变化时，插件会在回复末尾提醒一次。
+照常使用 Codex。插件自动检测降智，直接在回复末尾提醒，不额外调用模型。
 
-> ⚠️ **疑似降智** · 已连续两轮检测到异常。
+> ⚠️ **已检测到降智** · 返回型号低于所选型号。
 
-正常、恢复或信息不足时，对话保持原样。无需打开面板，也不会自动发题。**“疑似”表示有异常迹象，不能证明服务端实际更换了模型。**
+同一次降智只提醒一次。正常时不打扰，恢复后面板自动转绿。
 
 ## 安装或升级
 
-**Windows** 用户下载 [v1.7.1 双击升级包](https://github.com/SongZcode/codex-downgrade-watch/releases/download/v1.7.1/Codex-Downgrade-Watch-v1.7.1-Windows-x64.zip)。完全退出 Codex，解压后双击 EXE，按回车安装，再打开 Codex。从旧版升级请按下方说明启用自动跟随。
+**Windows** 用户下载 [v1.7.2 双击升级包](https://github.com/SongZcode/codex-downgrade-watch/releases/download/v1.7.2/Codex-Downgrade-Watch-v1.7.2-Windows-x64.zip)。完全退出 Codex，解压后双击 EXE，按回车安装，再打开 Codex。从旧版升级请按下方说明启用自动跟随。
 
 **macOS 和 Linux** 用户在 [发布页](https://github.com/SongZcode/codex-downgrade-watch/releases/latest) 选择对应系统和架构。以 Apple Silicon 为例。
 
@@ -17,26 +17,26 @@ chmod +x ./codex-downgrade-watch-darwin-arm64
 ./codex-downgrade-watch-darwin-arm64 install --daemon
 ```
 
-安装后不自动弹窗。需要查看时，再次双击同版本程序或运行 `codex-downgrade-watch ui`。小窗只给出「暂未发现降智」「疑似降智」「暂时无法判断」三种结果。点右上角铃铛可以关闭或开启对话提醒。
+安装后不自动弹窗。需要查看时，再次双击同版本程序或运行 `codex-downgrade-watch ui`。小窗直接显示「已检测到降智」或「状态正常」，并标明检测时间。点右上角铃铛可以关闭或开启对话提醒。
 
 ## 官方登录和中转站
 
 **ChatGPT 官方登录**使用你当前的登录账号。插件将 Codex 的 Responses 请求经本机回环地址转发到 OpenAI，不需要复制登录令牌。请求和回复会经过本机插件。请勿将监听地址暴露到局域网或互联网。官方按量 API 不适用此检测。
 
-**使用中转站**时，在 Codex 中配置好兼容 Responses 的提供商，再运行安装程序即可。默认安装会在本机为官方线路和已配置的 Responses 提供商分别分配路径，保留各自的上游地址。切换默认提供商后，检测结果会等新线路的首个有效回复。旧窗口仍可能沿用之前的连接，必要时请重新打开对话。
+**使用中转站**时，在 Codex 中配置好兼容 Responses 的提供商，再运行安装程序即可。默认安装会在本机为官方线路和已配置的 Responses 提供商分别分配路径，保留各自的上游地址。切换默认提供商后，检测结果会等新线路的首个有效回复。重新打开对话即可使用新线路。
 
-中转站可能过滤元数据。如果没有足够信息，面板会显示「暂时无法判断」。仅缺少普通响应头或缓存未命中不会触发提醒。中转站若重写模型名称，显示的型号也可能只是别名。
+例如，选择了 `gpt-5.4`，中转站却返回 `gpt-5.4-mini`，插件会在回复下方显示「已检测到降智」。
 
 从旧版本升级，请下载新版并重新运行安装，或在命令行升级后再运行 `codex-downgrade-watch install --upstream auto --daemon` 开启自动跟随。显式指定 `--upstream URL` 会固定上游。外部配置工具若移除插件注册，需要重新安装。使用 `codex-downgrade-watch doctor` 可在本机检查配置，无需请求模型。卸载请运行 `codex-downgrade-watch uninstall`。
 
 <details>
 <summary>更多选项与排查</summary>
 
-默认只在发现异常时提醒一次。同一异常持续期间不会重复。选择持续提醒后，插件会显示异常持续时间，并在恢复时通知一次。
+默认只在检测到降智时提醒一次。选择持续提醒后，插件会显示降智持续时间，并在恢复时通知一次。
 
 ```sh
 codex-downgrade-watch status                # 查看结果
-codex-downgrade-watch alerts changes        # 仅异常，默认
+codex-downgrade-watch alerts changes        # 仅首次降智时提醒，默认
 codex-downgrade-watch alerts all            # 持续提醒
 codex-downgrade-watch alerts off            # 关闭对话提醒
 codex-downgrade-watch alerts on             # 恢复上次设置
@@ -56,7 +56,7 @@ codex-downgrade-watch clear                 # 清除所有账号的本机记录
 <summary>检测依据与隐私</summary>
 
 - 只观察已有的 Codex Responses 对话。同一账号、上游路径、请求模型和协议在相邻两轮间隔不超过 24 小时且存在可比较元数据时，连续两轮缺少 `x-codex-safety-buffering-enabled` 才会提醒。单次缺失、明确关闭、值冲突、无效数据或没有可核对的元数据均不会单独触发提醒。
-- 如果上游报告了较低的 GPT 版本或明确的轻量型号，可以单独触发一次提醒。同版本后缀差异、日期快照和不明别名不触发这类提醒。字段可能被过滤，型号可能是别名，检测不能验证实际模型身份或推理能力。同一中转密钥后面的不同账号无法由客户端可靠区分。
+- 如果上游报告了较低的 GPT 版本或明确的轻量型号，可以单独触发一次提醒。同版本后缀差异、日期快照和不明别名不触发这类提醒。插件按中转站返回的型号与字段判定。共用同一个中转密钥的账号按一组统计。
 - 合并同一回复的多帧信息，跳过预热、工具中间步骤、取消、失败和辅助模型。有回合 ID 时按哈希去重。流式对话仅在成功结束后处理有限大小的末尾事件。结构化输出、纯 JSON、代码围栏或无法安全修改的回复保持原样。检测结果仍可在小窗查看。
 - 本机测试的 Codex CLI 0.180.0-alpha.5.1 在选择 `persistent` 时发送 `reasoning.effort=disabled`。插件保留该参数，上游拒绝参数不算降智。
 - 本地保存每个账号最近 100 条记录，最多 32 个账号。`state.json` 和 `state.json.turns` 只记录诊断所需的时间、型号、配额、协议、处理状态及不可逆标识等信息。插件不记录对话正文、原始登录令牌、完整错误正文或原始回合 ID。请勿把密钥写入上游地址。

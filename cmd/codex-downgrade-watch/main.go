@@ -179,7 +179,7 @@ func main() {
 }
 
 func printUsage() {
-	fmt.Fprintf(os.Stderr, `codex-downgrade-watch v%s — Codex 降智检测 · 异常时在对话中提醒
+	fmt.Fprintf(os.Stderr, `codex-downgrade-watch v%s — Codex 降智检测 · 降智时在对话中提醒
 
 用法:
   codex-downgrade-watch wizard    # 交互式一键安装向导（双击 exe 自动进入）
@@ -502,21 +502,21 @@ func formatLocalTime(iso string) string {
 func verdictLabel(v observer.Verdict) string {
 	switch v {
 	case observer.VerdictNormal:
-		return "已观察到安全缓冲开启"
+		return "状态正常"
 	case observer.VerdictSuspect:
-		return "单轮缺失，待观察"
+		return "单轮缺失，等待下一轮检测"
 	case observer.VerdictSignalMissing:
-		return "连续缺少安全缓冲字段"
+		return "已检测到降智"
 	case observer.VerdictDisabled:
 		return "安全缓冲关闭（false）"
 	case observer.VerdictModelMismatch:
 		return "模型名称不一致"
 	case observer.VerdictUnverifiedRelay:
-		return "检测信息不足"
+		return "检测数据不足"
 	case observer.VerdictUnsupportedEndpoint:
 		return "官方 API 不适用"
 	default:
-		return "还没有检测记录"
+		return "暂无检测数据"
 	}
 }
 
@@ -560,7 +560,7 @@ func runStatus(args []string) error {
 		return nil
 	}
 
-	headline := verdictLabel(snap.OverallVerdict)
+	headline := snap.Outcome().Title
 	switch {
 	case snap.Version > 0 && snap.Version < 6:
 		headline = "旧版记录不参与新版判断，请更新并重启代理"
@@ -572,10 +572,12 @@ func runStatus(args []string) error {
 	case snap.Retesting:
 		headline = "等待复测"
 	case snap.Stale || !proxyAlive:
-		headline = "历史记录 · " + headline
+		headline = "历史记录 · " + verdictLabel(snap.OverallVerdict)
 	}
 	fmt.Printf("%s\n", headline)
-	fmt.Printf("  %s\n", snap.OverallSummary)
+	if snap.OverallSummary != "" {
+		fmt.Printf("  %s\n", snap.OverallSummary)
+	}
 	if snap.LastCheckedAt != "" {
 		fmt.Printf("  最近检测: %s", formatLocalTime(snap.LastCheckedAt))
 		if snap.LastModel != "" {
@@ -661,7 +663,7 @@ func runAlerts(args []string) error {
 	if action == "status" {
 		snap, _, err := loadLocalStatus(cfg)
 		if os.IsNotExist(err) {
-			fmt.Println("默认仅在发现异常时提醒一次，正常回复保持原样。")
+			fmt.Println("默认仅在检测到降智时提醒一次，正常回复保持原样。")
 			return nil
 		}
 		if err != nil {
@@ -882,7 +884,8 @@ func runInstall(args []string) error {
 		return err
 	}
 	rawToml := normalizeConfigText(string(rawTomlBytes))
-	if _, err = parseUserConfig(rawToml); err != nil {
+	originalDoc, err := parseUserConfig(rawToml)
+	if err != nil {
 		return err
 	}
 	if len(rawTomlBytes) > 0 {
@@ -993,8 +996,14 @@ func runInstall(args []string) error {
 	newToml = upsertPluginBlocks(newToml, marketplaceDir)
 
 	newToml = withUserFormat(string(rawTomlBytes), newToml)
-	if _, err = parseUserConfig(newToml); err != nil {
+	nextDoc, err := parseUserConfig(newToml)
+	if err != nil {
 		return err
+	}
+	// A version-only upgrade must preserve the user's comments, whitespace
+	// and table order, even if rebuilding the managed blocks moved them.
+	if reflect.DeepEqual(originalDoc, nextDoc) {
+		newToml = string(rawTomlBytes)
 	}
 	if restart {
 		if err := stopDaemon(home); err != nil {
@@ -1052,7 +1061,7 @@ func runInstall(args []string) error {
 	if *noRoute {
 		fmt.Println("保留了原有连接设置，请确认对话已接入本机插件。")
 	} else {
-		fmt.Println("疑似降智时默认在对话里提醒一次，正常时不打扰。")
+		fmt.Println("检测到降智时默认在对话里提醒一次，正常时不打扰。")
 	}
 
 	if newWatchCfg.RouteMode == autoRouteMode {

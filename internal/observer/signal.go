@@ -208,13 +208,13 @@ func (s *StateStore) classifyLocked(r *TurnRecord) {
 		r.Note = "官方 API 不适用此信号"
 	case r.modelMismatch():
 		r.Verdict = VerdictModelMismatch
-		r.Note = "上游报告的模型名与请求不同，请核对别名与路由"
+		r.Note = "返回型号与所选型号不同"
 	case r.Signal == SignalOn:
 		r.Verdict = VerdictNormal
-		r.Note = "观察到安全缓冲开启"
+		r.Note = "安全缓冲已开启"
 	case r.Signal == SignalOff:
 		r.Verdict = VerdictDisabled
-		r.Note = "上游明确返回 false，不能据此推断模型"
+		r.Note = "安全缓冲已关闭"
 	case r.Signal == SignalInvalid || r.Signal == SignalConflict:
 		r.Verdict = VerdictUnverifiedRelay
 		r.Note = "安全缓冲字段无效或相互矛盾"
@@ -225,7 +225,7 @@ func (s *StateStore) classifyLocked(r *TurnRecord) {
 		r.Note = "缺少可核对的请求元数据"
 	default:
 		r.Verdict = VerdictSuspect
-		r.Note = "本次未观察到安全缓冲字段"
+		r.Note = "本轮缺少安全缓冲字段"
 	}
 }
 

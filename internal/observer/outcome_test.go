@@ -1,6 +1,7 @@
 package observer
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -19,40 +20,84 @@ func TestOutcomeAndConversationAgree(t *testing.T) {
 			t.Fatalf("got %s, want %s for %s", v.Title, want, snap.OverallVerdict)
 		}
 	}
-	assert("暂时无法判断")
+	assert("暂无检测数据")
 	s.finishReply(r, true)
-	assert("暂未发现降智")
+	assert("状态正常")
 	for _, sig := range []Signal{SignalOff, SignalInvalid, SignalConflict, SignalMissing} {
 		r.Signal = sig
 		r.SignalValues = 0
 		if s.finishReply(r, true) != nil {
 			t.Fatal("early notice")
 		}
-		assert("暂时无法判断")
+		if sig == SignalMissing {
+			assert("等待下一轮检测")
+		} else {
+			assert("检测数据不足")
+		}
 	}
 	n := s.finishReply(r, true)
 	if n == nil || n.text != missingFooter {
 		t.Fatal("missing notice")
 	}
-	assert("疑似降智")
+	assert("已检测到降智")
 	r.Signal = SignalOn
 	r.ResponseModel = "gpt-6.3-alias"
 	if s.finishReply(r, true) != nil {
 		t.Fatal("name alias warning")
 	}
-	assert("暂时无法判断")
+	assert("检测数据不足")
 	r.ResponseModel = "gpt-5.6"
 	if n := s.finishReply(r, true); n == nil || n.text != mismatchFooter {
 		t.Fatal("lower model missing")
 	}
-	assert("疑似降智")
+	assert("已检测到降智")
 	r.ResponseModel = r.RequestedModel
 	if s.finishReply(r, true) != nil {
 		t.Fatal("unexpected recovery")
 	}
-	assert("暂未发现降智")
+	assert("状态正常")
 	s.StartRetest()
-	assert("暂时无法判断")
+	assert("暂无检测数据")
+}
+
+// Use the same public result that the dashboard reads. A lower reported
+// model is actionable even on a relay that sends no other metadata.
+func TestRelayLowerModelResultAndNotice(t *testing.T) {
+	s, err := NewStateStore("", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	r := TurnRecord{Transport: "http_sse", Upstream: "relay.example", RequestedModel: "gpt-5.4", ResponseModel: "gpt-5.4-mini"}
+	check := func(state, title string) {
+		t.Helper()
+		payload, ok := s.statusJSON(true, "")
+		var v dashboardView
+		if !ok || json.Unmarshal(payload.data, &v) != nil || v.State != state || v.Title != title {
+			t.Fatalf("dashboard %s, expected %s / %s", payload.data, state, title)
+		}
+	}
+	check("waiting", "暂无检测数据")
+	const notice = "\n\n> ⚠️ **已检测到降智** · 返回型号低于所选型号。"
+	if got := s.finishReply(r, true); got == nil || got.text != notice {
+		t.Fatalf("unexpected notice: %+v", got)
+	}
+	check("downgraded", "已检测到降智")
+	if got := s.finishReply(r, true); got != nil {
+		t.Fatal("repeated the same warning")
+	}
+	r.ResponseModel = r.RequestedModel
+	r.Signal = SignalOn
+	if got := s.finishReply(r, true); got != nil {
+		t.Fatal("default recovery should be silent")
+	}
+	check("normal", "状态正常")
+	s.SetInlineAlertsEnabled(false)
+	r.ResponseModel = "gpt-5.4-mini"
+	if got := s.finishReply(r, true); got != nil {
+		t.Fatal("muted warning was shown")
+	}
+	check("downgraded", "已检测到降智")
 }
 
 func TestDirectHTTPNoComparableInformationIsQuiet(t *testing.T) {

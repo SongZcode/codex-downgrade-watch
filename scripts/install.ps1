@@ -41,7 +41,7 @@ try {
         throw "安装程序返回错误码 $LASTEXITCODE"
     }
     Write-Host ""
-    Write-Host "✅ 安装完成！请重启 Codex，异常时会在对话末尾提醒一次。" -ForegroundColor Green
+    Write-Host "✅ 安装完成！请重启 Codex，检测到降智时会在回复末尾提醒一次。" -ForegroundColor Green
     Write-Host "   随时运行 codex-downgrade-watch ui 打开状态看板，或 codex-downgrade-watch doctor 自检。" -ForegroundColor DarkGray
 } finally {
     Remove-Item -Recurse -Force -Path $TmpDir -ErrorAction SilentlyContinue

@@ -13,6 +13,7 @@ import (
 // requests upstream so injected alerts consume 0 follow-up context tokens and
 // models never echo or hallucinate alert banners.
 var alertBlockPrefixes = []string{
+	"\n\n> ⚠️ *降智已持续 ",
 	"\n\n> ⚠️ *仍疑似降智，已持续 ",
 	"\n\n> ⚠️ **【信号提醒】** ",
 	"\n\n> ⚠️ **【信号提醒·演练】** ",
@@ -28,6 +29,19 @@ var alertBlockPrefixes = []string{
 	"\n\n> 🛡️ *Codex 降智检测已生效",
 	"\n\n---\n> ℹ️ **【降智检测提示】",
 	"\n\n> ⚠️ *刚才这轮疑似命中了中转池里的降智号",
+}
+
+// Only strip exact notices, including those in conversations started before v1.7.2.
+// Legacy text is input-only. It must never be used to compose a new alert.
+var alertSuffixes = [...]string{
+	missingFooter, mismatchFooter, recoveredFooter,
+	simMissingFooter, simStillFooter, simRecoveredFooter,
+	"\n\n> ⚠️ **疑似降智** · 已连续两轮检测到异常。",
+	"\n\n> ⚠️ **疑似降智** · 返回的模型可能低于所选型号。",
+	"\n\n> ✅ **暂未发现降智** · 本轮已恢复正常。",
+	"\n\n> ⚠️ **疑似降智（演练）** · 这只是提醒预览。",
+	"\n\n> ⚠️ **仍疑似降智（演练）** · 这只是提醒预览。",
+	"\n\n> ✅ **暂未发现降智（演练）** · 这只是提醒预览。",
 }
 
 // Every supported footer has a quoted line. Go's encoder escapes '>' and
@@ -55,7 +69,7 @@ func StripInjectedAlertSuffix(text string) (string, bool) {
 	cur := text
 	for {
 		trimmed := false
-		for _, footer := range []string{missingFooter, mismatchFooter, recoveredFooter, simMissingFooter, simStillFooter, simRecoveredFooter} {
+		for _, footer := range alertSuffixes {
 			if before, ok := strings.CutSuffix(cur, footer); ok {
 				cur = before
 				changed = true

@@ -127,7 +127,7 @@ func TestInlineAlert_HTTPFullLifecycle_SkipToolsThrottleAndRecover(t *testing.T)
 	emitSafety.Store(false)
 	advance(time.Minute)
 	rawMiss1 := call()
-	if strings.Contains(rawMiss1, "疑似降智") {
+	if strings.Contains(rawMiss1, "已检测到降智") {
 		t.Fatalf("1st miss should not alarm yet: %s", rawMiss1)
 	}
 
@@ -135,7 +135,7 @@ func TestInlineAlert_HTTPFullLifecycle_SkipToolsThrottleAndRecover(t *testing.T)
 	toolOnly.Store(true)
 	advance(time.Minute)
 	rawTool := call()
-	if strings.Contains(rawTool, "疑似降智") || store.Snapshot().ConsecutiveMisses != 1 {
+	if strings.Contains(rawTool, "已检测到降智") || store.Snapshot().ConsecutiveMisses != 1 {
 		t.Fatalf("must not inject alert into tool-call-only turn: %s", rawTool)
 	}
 
@@ -145,7 +145,7 @@ func TestInlineAlert_HTTPFullLifecycle_SkipToolsThrottleAndRecover(t *testing.T)
 	rawAlert := call()
 	deltas := assertMonotonicSSE(t, rawAlert)
 	joined := strings.Join(deltas, "")
-	if !strings.Contains(joined, "Hello world") || !strings.Contains(joined, "疑似降智") {
+	if !strings.Contains(joined, "Hello world") || !strings.Contains(joined, "已检测到降智") {
 		t.Fatalf("expected inline downgrade alert appended to final text, got deltas=%q", joined)
 	}
 	if !strings.Contains(rawAlert, "response.completed") {
@@ -154,7 +154,7 @@ func TestInlineAlert_HTTPFullLifecycle_SkipToolsThrottleAndRecover(t *testing.T)
 
 	// Repeated misses show the compact 1-line ongoing red footer until recovered.
 	advance(5 * time.Minute)
-	if got := strings.Join(assertMonotonicSSE(t, call()), ""); !strings.Contains(got, "仍疑似降智，已持续 7 分钟") {
+	if got := strings.Join(assertMonotonicSSE(t, call()), ""); !strings.Contains(got, "降智已持续 7 分钟") {
 		t.Fatalf("expected compact ongoing red footer on later miss turn, got: %q", got)
 	}
 
@@ -163,7 +163,7 @@ func TestInlineAlert_HTTPFullLifecycle_SkipToolsThrottleAndRecover(t *testing.T)
 	if got := strings.Join(assertMonotonicSSE(t, call()), ""); got != "Hello world" || store.Snapshot().ConsecutiveMisses != 1 {
 		t.Fatalf("stale evidence used: %q", got)
 	}
-	if !strings.Contains(call(), "疑似降智") {
+	if !strings.Contains(call(), "已检测到降智") {
 		t.Fatal("missing alert in the new window")
 	}
 
@@ -171,7 +171,7 @@ func TestInlineAlert_HTTPFullLifecycle_SkipToolsThrottleAndRecover(t *testing.T)
 	advance(time.Hour)
 	rawRecover := call()
 	deltasRec := assertMonotonicSSE(t, rawRecover)
-	if !strings.Contains(strings.Join(deltasRec, ""), "暂未发现降智") {
+	if !strings.Contains(strings.Join(deltasRec, ""), "已恢复正常") {
 		t.Fatalf("expected recovery celebration alert, got %q", strings.Join(deltasRec, ""))
 	}
 
@@ -253,13 +253,13 @@ func TestInlineAlert_WebSocketMonotonicSeqAndOneShotSimulation(t *testing.T) {
 
 	// Turn 0: helper model codex-auto-review must NOT consume the simulation!
 	d0, c0 := readTurn("codex-auto-review")
-	if strings.Contains(strings.Join(d0, ""), "疑似降智") || c0 != "OK" {
+	if strings.Contains(strings.Join(d0, ""), "已检测到降智") || c0 != "OK" {
 		t.Fatalf("helper model should not steal simulation: d0=%v c0=%q", d0, c0)
 	}
 
 	// Turn 1: real frontier model consumes one-shot simulation with monotonic sequence numbers!
 	d1, c1 := readTurn("gpt-6.3-astra")
-	if !strings.Contains(strings.Join(d1, ""), "疑似降智（演练）") || !strings.Contains(c1, "疑似降智（演练）") {
+	if !strings.Contains(strings.Join(d1, ""), "已检测到降智（演练）") || !strings.Contains(c1, "已检测到降智（演练）") {
 		t.Fatalf("expected simulated alert on frontier WS turn: d1=%v c1=%q", d1, c1)
 	}
 

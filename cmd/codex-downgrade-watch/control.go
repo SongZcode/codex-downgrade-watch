@@ -85,7 +85,7 @@ func printPolicy(snap *observer.StateSnapshot) {
 	case snap.InlineAlertsDisabled:
 		fmt.Println("对话内提醒已静音，仍会记录信号。")
 	case snap.ChangesOnly:
-		fmt.Println("同一异常只在对话中提醒一次，正常和恢复时保持安静。")
+		fmt.Println("同一次降智只在对话中提醒一次，正常和恢复时保持安静。")
 	default:
 		fmt.Println("持续提醒已开启，连续缺失期间显示持续时间。")
 	}

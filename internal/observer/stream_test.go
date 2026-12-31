@@ -204,7 +204,7 @@ func TestCompressedPlainAndInvalidStreams(t *testing.T) {
 				p.ServeHTTP(w, httptest.NewRequest("POST", "http://localhost/responses", strings.NewReader(`{"model":"gpt-6.3-astra"}`)))
 				up.Close()
 				if strings.HasPrefix(in, "event:") {
-					if !strings.Contains(w.Body.String(), "疑似降智（演练）") || w.Header().Get("Content-Encoding") != "" || s.Snapshot().TotalObservedTurns != 1 {
+					if !strings.Contains(w.Body.String(), "已检测到降智（演练）") || w.Header().Get("Content-Encoding") != "" || s.Snapshot().TotalObservedTurns != 1 {
 						t.Fatal("missed compressed text/plain SSE")
 					}
 				} else if !bytes.Equal(body, w.Body.Bytes()) || w.Header().Get("Content-Encoding") != contentEncoding || s.Snapshot().PendingSimulation == "" {

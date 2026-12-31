@@ -274,8 +274,8 @@ func TestLateHeadersFailuresAndStructuredSSE(t *testing.T) {
 	}{
 		{"late_on", req, late(`{"X-Codex-Safety-Buffering-Enabled":true}`), 2, VerdictNormal, ""},
 		{"late_false", req, late(`{"X-Codex-Safety-Buffering-Enabled":false}`), 2, VerdictDisabled, ""},
-		{"late_model", req, late(`{"OpenAI-Model":"gpt-5.6-luna"}`), 2, VerdictModelMismatch, "返回的模型可能低于所选型号"},
-		{"snapshot", req, late(`{"X-OpenAI-Model":"gpt-6.3-astra-2026-12-20"}`), 2, VerdictSignalMissing, "疑似降智"},
+		{"late_model", req, late(`{"OpenAI-Model":"gpt-5.6-luna"}`), 2, VerdictModelMismatch, "返回型号低于所选型号"},
+		{"snapshot", req, late(`{"X-OpenAI-Model":"gpt-6.3-astra-2026-12-20"}`), 2, VerdictSignalMissing, "已检测到降智"},
 		{"eof_after_text", req, ok[:strings.Index(ok, "event: response.completed")], 1, VerdictSuspect, ""},
 		{"failed", req, strings.ReplaceAll(ok, "response.completed", "response.failed"), 1, VerdictSuspect, ""},
 		{"cancelled", req, strings.ReplaceAll(ok, "response.completed", "response.cancelled"), 1, VerdictSuspect, ""},
@@ -496,7 +496,7 @@ func TestDirectTextPlainStreamAndPlainJSON(t *testing.T) {
 		}
 		w := httptest.NewRecorder()
 		p.ServeHTTP(w, req)
-		if strings.Contains(w.Body.String(), "疑似降智") != (i == 1) || (i > 1 && w.Body.String() != rawJSON) {
+		if strings.Contains(w.Body.String(), "已检测到降智") != (i == 1) || (i > 1 && w.Body.String() != rawJSON) {
 			t.Fatalf("incorrect text/plain handling at %d: %s", i, w.Body.String())
 		}
 	}
@@ -578,7 +578,7 @@ func TestWebSocketRelayHandshakeTurnStateDetectsMissingSignal(t *testing.T) {
 		t.Fatalf("turn 1 unexpected notice: %q", out)
 	}
 	// Turn 2: signal_missing -> initial warning
-	if out := runTurn(false); !strings.Contains(out, "疑似降智") {
+	if out := runTurn(false); !strings.Contains(out, "已检测到降智") {
 		t.Fatalf("turn 2 expected missing-signal alert, got %q (snap=%+v)", out, s.Snapshot())
 	}
 	// Neither continued absence nor recovery should add more text by default.
@@ -652,7 +652,7 @@ func TestCommentaryPlusFinalAnswerAndWebSearchObserved(t *testing.T) {
 	if gotC := gjson.Get(completedData, "response.output.1.content.0.text").String(); gotC != "checking..." {
 		t.Fatalf("commentary output altered: %q", gotC)
 	}
-	if gotF := gjson.Get(completedData, "response.output.2.content.0.text").String(); !strings.Contains(gotF, "Final answer\n\n> ⚠️ **疑似降智**") {
+	if gotF := gjson.Get(completedData, "response.output.2.content.0.text").String(); !strings.Contains(gotF, "Final answer\n\n> ⚠️ **已检测到降智**") {
 		t.Fatalf("final_answer must receive inline alert, got: %q", gotF)
 	}
 }
@@ -711,7 +711,7 @@ func TestCompressedSSELateMetadataTriggersInlineAlert(t *testing.T) {
 	if got := s.Snapshot(); got.OverallVerdict != VerdictModelMismatch {
 		t.Fatalf("expected model_mismatch, got %+v", got)
 	}
-	if !strings.Contains(w.Body.String(), "返回的模型可能低于所选型号") {
+	if !strings.Contains(w.Body.String(), "返回型号低于所选型号") {
 		t.Fatalf("expected inline alert on compressed SSE stream, got: %s", w.Body.String())
 	}
 }

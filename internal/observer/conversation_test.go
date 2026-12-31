@@ -219,8 +219,8 @@ func TestIneligibleFinalNeverConsumesNotice(t *testing.T) {
 	}
 }
 
-func TestCurrentNoticesRoundTrip(t *testing.T) {
-	for _, footer := range []string{missingFooter, mismatchFooter, recoveredFooter, simMissingFooter, simStillFooter, simRecoveredFooter} {
+func TestCurrentAndLegacyNoticesRoundTrip(t *testing.T) {
+	for _, footer := range alertSuffixes {
 		text := "示例文字" + footer
 		body, _ := json.Marshal(map[string]any{"input": []any{
 			map[string]string{"role": "assistant", "content": text},

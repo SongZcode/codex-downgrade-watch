@@ -713,12 +713,12 @@ func (s *StateStore) peekAlert(rec TurnRecord) (AlertKind, string) {
 }
 
 const (
-	missingFooter      = "\n\n> ⚠️ **疑似降智** · 已连续两轮检测到异常。"
-	mismatchFooter     = "\n\n> ⚠️ **疑似降智** · 返回的模型可能低于所选型号。"
-	recoveredFooter    = "\n\n> ✅ **暂未发现降智** · 本轮已恢复正常。"
-	simMissingFooter   = "\n\n> ⚠️ **疑似降智（演练）** · 这只是提醒预览。"
-	simStillFooter     = "\n\n> ⚠️ **仍疑似降智（演练）** · 这只是提醒预览。"
-	simRecoveredFooter = "\n\n> ✅ **暂未发现降智（演练）** · 这只是提醒预览。"
+	missingFooter      = "\n\n> ⚠️ **" + titleDowngraded + "** · 连续两轮异常。"
+	mismatchFooter     = "\n\n> ⚠️ **" + titleDowngraded + "** · 返回型号低于所选型号。"
+	recoveredFooter    = "\n\n> ✅ **已恢复正常**"
+	simMissingFooter   = "\n\n> ⚠️ **" + titleDowngraded + "（演练）**"
+	simStillFooter     = "\n\n> ⚠️ **降智持续中（演练）**"
+	simRecoveredFooter = "\n\n> ✅ **已恢复正常（演练）**"
 )
 
 func (s *StateStore) peekAlertLocked(rec TurnRecord) (AlertKind, string) {
@@ -767,7 +767,7 @@ func (s *StateStore) peekAlertLocked(rec TurnRecord) (AlertKind, string) {
 			if since == "" && prev != nil {
 				since = prev.Timestamp
 			}
-			return AlertStillMissing, fmt.Sprintf("\n\n> ⚠️ *仍疑似降智，已持续 %s。*", formatElapsedZH(since, s.now()))
+			return AlertStillMissing, fmt.Sprintf("\n\n> ⚠️ *降智已持续 %s。*", formatElapsedZH(since, s.now()))
 		}
 	}
 	return AlertNone, ""
@@ -1124,23 +1124,26 @@ func (s *StateStore) recomputeAccountLocked(acct *AccountState) {
 func (s *StateStore) buildAccountSummaryLocked(acct *AccountState) {
 	switch acct.OverallVerdict {
 	case VerdictUnsupportedEndpoint:
-		acct.OverallSummary = "当前使用官方按量 API，不能用 ChatGPT 安全缓冲字段判断模型。"
+		acct.OverallSummary = "官方按量 API 不支持此项检测。"
 	case VerdictUnverifiedRelay:
-		acct.OverallSummary = "本次缺少可用的元数据，无法区分字段未透传、无效或协议差异。请查看技术详情。"
+		acct.OverallSummary = "检测数据不足。当前回复缺少有效的检测字段。"
 	case VerdictDisabled:
-		acct.OverallSummary = "服务端明确返回 false。关闭安全缓冲不代表模型发生切换。"
+		acct.OverallSummary = "服务端已关闭安全缓冲。"
 	case VerdictModelMismatch:
-		acct.OverallSummary = "服务端报告的模型名称与请求不一致，可能是别名、路由或模型切换，请核对技术详情。"
+		acct.OverallSummary = "返回型号与所选型号不同。"
+		if t := lastEvaluation(acct); t != nil && t.lowerReportedModel() {
+			acct.OverallSummary = titleDowngraded + "。返回型号低于所选型号。"
+		}
 	case VerdictNoData:
 		acct.OverallSummary = "等待下一次正常对话。检测不会额外发送模型请求。"
 	case VerdictNormal:
-		acct.OverallSummary = "本次观察到安全缓冲开启。该字段不能单独证明实际模型身份。"
+		acct.OverallSummary = titleNormal + "。安全缓冲已开启。"
 	case VerdictSuspect:
-		acct.OverallSummary = "本次缺少安全缓冲字段。等待同一模型和传输方式的下一轮有效记录。"
+		acct.OverallSummary = "本轮缺少安全缓冲字段，等待下一轮检测。"
 	case VerdictSignalMissing:
-		acct.OverallSummary = fmt.Sprintf("最近连续 %d 轮未观察到安全缓冲字段。可能存在路由变化或字段过滤，无法据此确认切换到了小模型。", acct.ConsecutiveMisses)
+		acct.OverallSummary = fmt.Sprintf(titleDowngraded+"。连续 %d 轮缺少安全缓冲字段。", acct.ConsecutiveMisses)
 	}
 	if acct.Stale {
-		acct.OverallSummary = "记录已超过 24 小时，请等待新对话，以下仅为历史结果。" + acct.OverallSummary
+		acct.OverallSummary = "历史结果（超过 24 小时） · " + acct.OverallSummary
 	}
 }

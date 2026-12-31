@@ -44,6 +44,15 @@ func (s *StateStore) refreshStaleLocked() {
 	}
 }
 
+// Keep the panel, terminal and in-chat notices on the same wording.
+const (
+	titleDowngraded = "已检测到降智"
+	titleNormal     = "状态正常"
+	titleWaiting    = "暂无检测数据"
+	titleIncomplete = "检测数据不足"
+	titleNextTurn   = "等待下一轮检测"
+)
+
 // Outcome is the user-facing conclusion. Technical details are available
 // only through the explicit diagnostic API and the verbose CLI.
 type Outcome struct {
@@ -54,17 +63,21 @@ type Outcome struct {
 
 func (a *AccountState) Outcome() Outcome {
 	if a == nil || a.Retesting || a.Stale || a.EffortIssue != "" || a.OverallVerdict == VerdictNoData {
-		return Outcome{State: "waiting", Title: "暂时无法判断"}
+		return Outcome{State: "waiting", Title: titleWaiting}
 	}
-	v := Outcome{State: "unknown", Title: "暂时无法判断", CheckedAt: a.LastCheckedAt}
+	v := Outcome{State: "unknown", Title: titleIncomplete, CheckedAt: a.LastCheckedAt}
 	switch a.OverallVerdict {
+	case VerdictUnsupportedEndpoint:
+		v.Title = "当前接口不支持检测"
+	case VerdictSuspect:
+		v.Title = titleNextTurn
 	case VerdictNormal:
-		v.State, v.Title = "normal", "暂未发现降智"
+		v.State, v.Title = "normal", titleNormal
 	case VerdictSignalMissing:
-		v.State, v.Title = "suspected", "疑似降智"
+		v.State, v.Title = "downgraded", titleDowngraded
 	case VerdictModelMismatch:
 		if last := lastEvaluation(a); last != nil && last.lowerReportedModel() {
-			v.State, v.Title = "suspected", "疑似降智"
+			v.State, v.Title = "downgraded", titleDowngraded
 		}
 	}
 	return v

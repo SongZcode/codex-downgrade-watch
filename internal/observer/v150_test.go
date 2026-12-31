@@ -91,7 +91,7 @@ func TestPerAccountIsolation_NoCrossContaminationOrFalseRecovery(t *testing.T) {
 	_ = sendAs("sk-account-A")
 	advance(time.Minute)
 	rawA2 := sendAs("sk-account-A")
-	if !strings.Contains(rawA2, "疑似降智") {
+	if !strings.Contains(rawA2, "已检测到降智") {
 		t.Fatalf("expected Account A downgrade alert on 2nd miss, got: %s", rawA2)
 	}
 
@@ -112,14 +112,14 @@ func TestPerAccountIsolation_NoCrossContaminationOrFalseRecovery(t *testing.T) {
 	if body := sendAs("sk-account-A"); strings.Contains(body, "【") || store.Snapshot().ConsecutiveMisses != 1 {
 		t.Fatalf("stale warning after switching accounts: %s", body)
 	}
-	if !strings.Contains(sendAs("sk-account-A"), "疑似降智") {
+	if !strings.Contains(sendAs("sk-account-A"), "已检测到降智") {
 		t.Fatal("no notice on two new misses")
 	}
 
 	emitSafety.Store(true)
 	advance(time.Hour)
 	rawARecovered := sendAs("sk-account-A")
-	if !strings.Contains(rawARecovered, "暂未发现降智") || strings.Contains(rawARecovered, "3 天") {
+	if !strings.Contains(rawARecovered, "已恢复正常") || strings.Contains(rawARecovered, "3 天") {
 		t.Fatalf("expected signal recovery without stale duration, got: %s", rawARecovered)
 	}
 }
@@ -150,7 +150,7 @@ func TestSelfLearningFrontierModel(t *testing.T) {
 		CodexHeadersObserved: true,
 	})
 	kind, text := store.peekAlert(TurnRecord{Transport: "websocket", RequestedModel: "gpt-9-supernova", Upstream: "chatgpt.com", MetadataObserved: true})
-	if kind != AlertMissing || !strings.Contains(text, "疑似降智") {
+	if kind != AlertMissing || !strings.Contains(text, "已检测到降智") {
 		t.Fatalf("auto-learned model must trigger downgrade alert on 2nd miss: kind=%s text=%q", kind, text)
 	}
 }

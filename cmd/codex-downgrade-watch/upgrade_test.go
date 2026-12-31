@@ -46,6 +46,42 @@ func TestExplicitLocalRelayRoundTrip(t *testing.T) {
 	}
 }
 
+func TestVersionOnlyUpgradePreservesUserConfig(t *testing.T) {
+	home := t.TempDir()
+	file := filepath.Join(home, "config.toml")
+	if err := os.WriteFile(file, []byte("\ufeffmodel = 'gpt-5.4'\r\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--codex-home", home, "--no-path", "--listen", testListenAddress(t), "--upstream", "auto"}
+	if err := runInstall(args); err != nil {
+		t.Fatal(err)
+	}
+	base, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Replace(string(base), "enabled = true", "enabled = true  # keep my comments", 1)
+	want += "\r\n[profiles.test]\r\nmodel = 'gpt-5.4'\r\n"
+	if err := os.WriteFile(file, []byte(want), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runInstall(args); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(file)
+	if err != nil || string(got) != want {
+		t.Fatal("reformatted unchanged config", err)
+	}
+	after, err := os.Stat(file)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatal("replaced unchanged config", err)
+	}
+}
+
 func TestUnsafeUpstreamRejectedBeforeChanges(t *testing.T) {
 	addr := testListenAddress(t)
 	_, port, _ := net.SplitHostPort(addr)

@@ -253,6 +253,9 @@ func putConfig(file string, data []byte, expected *[]byte) error {
 		if !bytes.Equal(current, *expected) {
 			return errors.New("配置已被其他程序更新，稍后重新读取")
 		}
+		if readErr == nil && bytes.Equal(current, data) {
+			return nil
+		}
 	}
 	return os.Rename(path, file)
 }

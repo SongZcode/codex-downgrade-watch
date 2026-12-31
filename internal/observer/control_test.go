@@ -38,7 +38,7 @@ func TestStatusCachingExpiryAndAccountBoundaries(t *testing.T) {
 	if err := json.Unmarshal(r.Body.Bytes(), &v); err != nil {
 		t.Fatal(err)
 	}
-	if v.State != "normal" || v.Title != "暂未发现降智" || v.CheckedAt == "" || strings.Contains(r.Body.String(), "recent_turns") ||
+	if v.State != "normal" || v.Title != "状态正常" || v.CheckedAt == "" || strings.Contains(r.Body.String(), "recent_turns") ||
 		strings.Contains(r.Body.String(), first.ServerModel) || strings.Contains(r.Body.String(), second.ServerModel) ||
 		strings.Contains(r.Body.String(), first.AccountKey) || strings.Contains(r.Body.String(), first.TurnKey) {
 		t.Fatal("account isolation")
