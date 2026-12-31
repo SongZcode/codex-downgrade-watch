@@ -12,7 +12,7 @@
 
 ## 安装或升级
 
-**Windows** 用户下载 [v1.7.4 双击升级包](https://github.com/SongZcode/codex-downgrade-watch/releases/download/v1.7.4/Codex-Downgrade-Watch-v1.7.4-Windows-x64.zip)。完全退出 Codex，解压后双击 EXE，按回车安装，再打开 Codex。从旧版升级请按下方说明启用自动跟随。
+**Windows** 用户下载 [v1.7.5 双击升级包](https://github.com/SongZcode/codex-downgrade-watch/releases/download/v1.7.5/Codex-Downgrade-Watch-v1.7.5-Windows-x64.zip)。完全退出 Codex，解压后双击 EXE，按回车安装，再打开 Codex。从旧版升级请按下方说明启用自动跟随。
 
 **macOS 和 Linux** 用户在 [发布页](https://github.com/SongZcode/codex-downgrade-watch/releases/latest) 选择对应系统和架构。以 Apple Silicon 为例。
 
@@ -22,6 +22,8 @@ chmod +x ./codex-downgrade-watch-darwin-arm64
 ```
 
 安装后不自动弹窗。需要查看时，再次双击同版本程序或运行 `codex-downgrade-watch ui`。小窗直接显示「已检测到降智」或「状态正常」，并标明检测时间。点右上角铃铛可以关闭或开启对话提醒。
+
+Windows 上使用独立小窗，按显示器缩放比例排版。重复打开会回到同一个窗口。没有可用的 WebView2 运行时时，会改用浏览器。
 
 ## 官方登录和中转站
 

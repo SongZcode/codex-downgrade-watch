@@ -1,0 +1,45 @@
+/* The window already has the product name and icon in its title bar. */
+:root body {
+  min-height: 100svh;
+  background: var(--surface);
+}
+:root main {
+  width: 100%;
+  min-height: 100svh;
+  display: grid;
+  align-items: center;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+:root header {
+  position: absolute;
+  z-index: 1;
+  inset: 7px 8px auto auto;
+  margin: 0;
+  font-size: 0;
+  gap: 0;
+}
+:root header img { display: none }
+:root #bell { color: var(--muted) }
+:root #bell[aria-pressed=true] { color: var(--good) }
+:root section {
+  margin: 0;
+  width: 100%;
+  padding: 16px 10px 14px;
+}
+:root .mark { width: 60px; height: 60px; box-shadow: 0 0 0 8px color-mix(in srgb,var(--tone) 5%,transparent) }
+:root .mark svg { width: 36px; height: 36px }
+:root h1 { margin: 21px 0 5px; font-size: clamp(18px,7.4vw,25px); line-height: 1.4; letter-spacing: .01em }
+:root p { font-size: 14px }
+:root #feedback {
+  inset: auto 6px 7px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+@media (max-height:205px) {
+  :root .mark { width: 48px; height: 48px }
+  :root h1 { margin-top: 15px; font-size: 21px }
+  :root section { padding-block: 12px 24px }
+  :root #feedback { bottom: 3px }
+}

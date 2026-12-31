@@ -632,17 +632,24 @@ func runStatus(args []string) error {
 func runUI(args []string) error {
 	fs := flag.NewFlagSet("ui", flag.ExitOnError)
 	codexHome := fs.String("codex-home", defaultCodexHome(), "Codex home directory")
+	host := fs.Bool("window-host", false, "Serve the desktop status window")
 	_ = fs.Parse(args)
 
 	cfg := loadWatchConfig(*codexHome)
+	if *host {
+		return servePanel(cfg.ListenAddr)
+	}
+	hideOwnConsoleIfStandalone()
 	if !proxyAlreadyAlive(cfg.ListenAddr) {
 		if err := startDaemon(*codexHome); err != nil {
 			return fmt.Errorf("本地监听代理未启动且自动拉起失败: %w", err)
 		}
 	}
 	dashURL := "http://" + cfg.ListenAddr + observer.ControlPrefix + "status"
-	if err := mcp.OpenDashboardWindow(dashURL); err != nil {
-		return fmt.Errorf("打开可视化窗口失败（可手动访问 %s）: %w", dashURL, err)
+	if !launchPanel(*codexHome) {
+		if err := mcp.OpenDashboardWindow(dashURL); err != nil {
+			return fmt.Errorf("打开可视化窗口失败（可手动访问 %s）: %w", dashURL, err)
+		}
 	}
 	fmt.Printf("已打开检测结果 %s\n", dashURL)
 	return nil

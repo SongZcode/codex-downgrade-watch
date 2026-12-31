@@ -1,6 +1,6 @@
 {
   "name": "codex-downgrade-watch",
-  "version": "1.7.4",
+  "version": "1.7.5",
   "description": "降智时每条 Codex 回复都提醒，恢复正常后只提醒一次。",
   "author": {
     "name": "SongZcode",

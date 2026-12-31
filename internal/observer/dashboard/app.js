@@ -1,5 +1,17 @@
 'use strict';
 
+// Some browsers restore an older app frame instead of the requested size.
+// Fit only a standalone app at launch. Never resize an ordinary browser tab.
+if (location.search === '?window=popup' && window === top &&
+    matchMedia('(display-mode: standalone), (display-mode: minimal-ui)').matches &&
+    (innerWidth > 430 || innerHeight > 360)) {
+  try {
+    window.resizeTo(356 + Math.max(0,outerWidth-innerWidth), 268 + Math.max(0,outerHeight-innerHeight));
+  } catch {
+    // Window management is optional. Polling and alert controls must still work.
+  }
+}
+
 const $ = id => document.getElementById(id);
 const bell = $('bell');
 const pad = n => String(n).padStart(2,'0');

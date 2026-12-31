@@ -17,9 +17,19 @@ jobs:
       - run: go test -race -v ./...
       - run: go vet ./...
 
+  windows-panel:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go test -run '^TestPanel' ./cmd/codex-downgrade-watch
+      - run: go vet ./cmd/codex-downgrade-watch
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: test
+    needs: [test, windows-panel]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -42,7 +52,7 @@ jobs:
           exe=codex-downgrade-watch-windows-amd64.exe
           package="Codex-Downgrade-Watch-${GITHUB_REF_NAME}-Windows-x64.zip"
           sha256sum "$exe" > SHA256SUMS.txt
-          zip -q -j "$package" "$exe" ../README.md ../LICENSE SHA256SUMS.txt
+          zip -q -j "$package" "$exe" ../README.md ../LICENSE ../THIRD_PARTY_NOTICES.txt SHA256SUMS.txt
           unzip -tq "$package"
           sha256sum codex-downgrade-watch-* "$package" > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
@@ -51,6 +61,8 @@ jobs:
         with:
           fail_on_unmatched_files: true
           body: |
+            **Windows 检测小窗更紧凑了。** 窗口会按屏幕缩放比例调整，去掉大块空白。再次打开，会回到已有的小窗。
+
             > ⚠️ **已检测到降智**
 
             降智期间，每条回复末尾都会显示这一行。恢复后的第一条正常回复末尾会显示下面这句。
