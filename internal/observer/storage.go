@@ -33,6 +33,7 @@ type checkpointFile struct {
 	Checkpoint string `json:"checkpoint,omitempty"`
 	// The pre-1.7.3 default was changes_only=true. This marker separates
 	// old defaults from users explicitly choosing that policy after upgrade.
+	// Version 2 also records one pending recovery per affected account.
 	ReplyPolicyVersion int `json:"reply_policy_version,omitempty"`
 }
 
@@ -67,6 +68,19 @@ func LoadSnapshot(path string) (*StateSnapshot, error) {
 	if disk.Checkpoint != "" {
 		if err = s.replay(path+".turns", disk.Checkpoint); err != nil {
 			return nil, err
+		}
+	}
+	if disk.ReplyPolicyVersion < 2 {
+		// Old journals never recorded a recovery delivery. Carry only a
+		// downgrade still active at upgrade, never an already ended one.
+		for _, a := range s.snapshot.Accounts {
+			if a == nil {
+				continue
+			}
+			a.RecoveryPendingAt = ""
+			if last := lastEvaluation(a); s.snapshot.Version == 6 && !s.snapshot.RoutePending && !s.snapshot.InlineAlertsDisabled && !a.Retesting && last.downgraded() {
+				a.RecoveryPendingAt = last.Timestamp
+			}
 		}
 	}
 	return &s.snapshot, nil
@@ -177,7 +191,7 @@ func (s *StateStore) persistLocked() (err error) {
 		return err
 	}
 	id := rand.Text()
-	raw, err := json.Marshal(checkpointFile{StateSnapshot: s.snapshot, Checkpoint: id, ReplyPolicyVersion: 1})
+	raw, err := json.Marshal(checkpointFile{StateSnapshot: s.snapshot, Checkpoint: id, ReplyPolicyVersion: 2})
 	if err != nil {
 		return err
 	}

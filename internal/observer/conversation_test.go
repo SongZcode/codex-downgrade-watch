@@ -13,6 +13,13 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func requireRecovery(t *testing.T, n *turnAlertInjector) {
+	t.Helper()
+	if n == nil || n.kind != AlertRecovered || n.text != "\n\n✅ **已恢复正常**" {
+		t.Fatalf("expected one recovery footer, got %+v", n)
+	}
+}
+
 func TestEveryReplyMigrationAndPolicies(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	// A v1.6.1 installation may be waiting to greet the user after upgrade.
@@ -46,8 +53,12 @@ func TestEveryReplyMigrationAndPolicies(t *testing.T) {
 		t.Fatal("restart suppressed the next affected reply")
 	}
 	r.Signal = SignalOn
-	if s.finishReply(r, false) != nil || s.finishReply(r, true) != nil {
-		t.Fatal("quiet recovery leaked")
+	if s.finishReply(r, false) != nil {
+		t.Fatal("changed structured reply")
+	}
+	requireRecovery(t, s.finishReply(r, true))
+	if s.finishReply(r, true) != nil {
+		t.Fatal("second recovery")
 	}
 	s.SetAlertPolicy(false)
 	s.SetInlineAlertsEnabled(false)
@@ -68,8 +79,9 @@ func TestEveryReplyMigrationAndPolicies(t *testing.T) {
 	}
 	r.Signal = SignalOn
 	s.finishReply(r, false)
+	requireRecovery(t, s.finishReply(r, true))
 	if s.finishReply(r, true) != nil {
-		t.Fatal("normal prose received a deferred recovery notice")
+		t.Fatal("repeated deferred recovery")
 	}
 }
 
@@ -113,8 +125,16 @@ func TestSavedAlertsPolicyUpgrade(t *testing.T) {
 			t.Fatal("explicit changes policy lost on restart")
 		}
 		r.ResponseModel = r.RequestedModel
+		notice := s.finishReply(r, true)
+		if muted {
+			if notice != nil {
+				t.Fatal("unmuting replayed a recovery from muted turns")
+			}
+		} else {
+			requireRecovery(t, notice)
+		}
 		if s.finishReply(r, true) != nil {
-			t.Fatal("recovery must be silent")
+			t.Fatal("repeated recovery after restart")
 		}
 		r.ResponseModel = "gpt-5.4-mini"
 		if s.finishReply(r, true) == nil || s.finishReply(r, true) != nil {
@@ -318,13 +338,18 @@ func TestNoticeOutsideCodeAndNoDuplicate(t *testing.T) {
 		if stripped, ok := StripInjectedAlertSuffix(got); !ok || stripped != code {
 			t.Fatal("changed code during history cleanup")
 		}
-		if canAppendNotice(got+"  \n") || canAppendNotice(DowngradeNotice) {
+		if canAppendNotice(got+"  \n") || canAppendNotice(DowngradeNotice) || canAppendNotice(RecoveryNotice) || canAppendNotice(code+recoveredFooter+"  \n") {
 			t.Fatal("duplicated warning")
 		}
 	}
 }
 
 func TestEscapedNoticeHistory(t *testing.T) {
+	raw := []byte(`{"input":[{"role":"assistant","content":"answer\n\n\u2705 **已恢复正常**"},{"role":"user","content":"answer\n\n\u2705 **已恢复正常**"}]}`)
+	cleaned, ok := StripAlertsFromRequestJSON(raw)
+	if !ok || gjson.GetBytes(cleaned, "input.0.content").String() != "answer" || gjson.GetBytes(cleaned, "input.1.content").String() != "answer"+recoveredFooter {
+		t.Fatal("incorrectly handled escaped recovery notice", string(cleaned))
+	}
 	for _, prefix := range []string{`\n\n\u26a0\ufe0f`, `\u000A\u000A\u26A0\uFE0F`} {
 		text := `answer` + prefix + ` **已检测到降智**`
 		body := []byte(`{"input":[{"role":"assistant","content":"` + text + `"},{"role":"user","content":"` + text + `"}]}`)

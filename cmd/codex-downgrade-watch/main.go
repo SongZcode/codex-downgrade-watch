@@ -663,7 +663,7 @@ func runAlerts(args []string) error {
 	if action == "status" {
 		snap, _, err := loadLocalStatus(cfg)
 		if os.IsNotExist(err) {
-			fmt.Println("默认在降智期间的每条回复末尾提醒，正常时不打扰。")
+			fmt.Println("默认在降智期间逐条提醒，恢复正常后只提醒一次。")
 			return nil
 		}
 		if err != nil {
@@ -1061,7 +1061,7 @@ func runInstall(args []string) error {
 	if *noRoute {
 		fmt.Println("保留了原有连接设置，请确认对话已接入本机插件。")
 	} else {
-		fmt.Println("降智期间，每条回复末尾都会提醒。正常时不打扰。")
+		fmt.Println("降智期间每条回复都提醒，恢复正常后只提醒一次。")
 	}
 
 	if newWatchCfg.RouteMode == autoRouteMode {

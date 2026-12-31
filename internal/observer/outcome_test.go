@@ -52,8 +52,9 @@ func TestOutcomeAndConversationAgree(t *testing.T) {
 	}
 	assert("已检测到降智")
 	r.ResponseModel = r.RequestedModel
+	requireRecovery(t, s.finishReply(r, true))
 	if s.finishReply(r, true) != nil {
-		t.Fatal("unexpected recovery")
+		t.Fatal("unexpected repeated recovery")
 	}
 	assert("状态正常")
 	s.StartRetest()
@@ -88,8 +89,9 @@ func TestRelayLowerModelResultAndNotice(t *testing.T) {
 	}
 	r.ResponseModel = r.RequestedModel
 	r.Signal = SignalOn
-	if got := s.finishReply(r, true); got != nil {
-		t.Fatal("default recovery should be silent")
+	requireRecovery(t, s.finishReply(r, true))
+	if s.finishReply(r, true) != nil {
+		t.Fatal("unexpected repeated relay recovery")
 	}
 	check("normal", "状态正常")
 	s.SetInlineAlertsEnabled(false)
@@ -125,7 +127,7 @@ func TestSmallWindowContainsOnlyResultAndReminderToggle(t *testing.T) {
 			}
 		}
 	}
-	for _, footer := range []string{downgradeFooter, simMissingFooter, simStillFooter, simRecoveredFooter} {
+	for _, footer := range []string{downgradeFooter, recoveredFooter, simMissingFooter, simStillFooter, simRecoveredFooter} {
 		if strings.Count(footer, "\n") != 2 || strings.Contains(footer, "安全缓冲") || strings.Contains(footer, "信号") {
 			t.Fatal("inline notice should be one plain sentence", footer)
 		}

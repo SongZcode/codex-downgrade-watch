@@ -79,5 +79,5 @@ else
 fi
 
 echo ""
-echo "✅ 安装完成！请重启 Codex，降智期间每条回复末尾都会提醒，正常时不打扰。"
+echo "✅ 安装完成！请重启 Codex，降智期间每条回复都提醒，恢复正常后只提醒一次。"
 echo "   随时运行 codex-downgrade-watch ui 打开状态看板，或 codex-downgrade-watch doctor 自检。"

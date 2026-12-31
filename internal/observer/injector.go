@@ -123,9 +123,16 @@ func finalMessage(resp gjson.Result) (replyText, bool) {
 	return target, ok
 }
 
+func endsInNotice(trimmed, notice string) bool {
+	return trimmed == notice || strings.HasSuffix(trimmed, "\n"+notice)
+}
+
 func canAppendNotice(text string) bool {
 	v := strings.TrimSpace(text)
-	if v == "" || json.Valid([]byte(v)) || v == DowngradeNotice || strings.HasSuffix(v, "\n"+DowngradeNotice) {
+	if v == "" || json.Valid([]byte(v)) {
+		return false
+	}
+	if endsInNotice(v, DowngradeNotice) || endsInNotice(v, RecoveryNotice) {
 		return false
 	}
 	// An unterminated Markdown block would absorb the footer as literal code.
@@ -162,7 +169,7 @@ type noticePlan struct {
 func (t *replyTail) plan() (noticePlan, bool) {
 	var plan noticePlan
 	if t.blocked || len(t.pending) == 0 {
-		return plan, false
+		return noticePlan{}, false
 	}
 	plan.slots = make([]gjson.Result, len(t.pending))
 	seenItem := false
@@ -182,7 +189,7 @@ func (t *replyTail) plan() (noticePlan, bool) {
 		case "response.output_item.done":
 			target, ok = messageText(gjson.GetBytes(e.data, "item"), int(gjson.GetBytes(e.data, "output_index").Int()))
 			if seenItem {
-				return plan, false
+				return noticePlan{}, false
 			}
 			seenItem = true
 		case "response.completed", "response.done":
@@ -198,13 +205,13 @@ func (t *replyTail) plan() (noticePlan, bool) {
 		}
 		if !ok || !gjson.ValidBytes(e.data) || target.out < 0 || target.part < 0 ||
 			(t.openID != "" && target.id != "" && t.openID != target.id) {
-			return plan, false
+			return noticePlan{}, false
 		}
 		if prev := plan.target; prev.text.Exists() {
 			if prev.text.String() != target.text.String() || prev.part != target.part ||
 				(prev.id != "" && target.id != "" && prev.id != target.id) ||
 				(prev.out != target.out && (prev.id == "" || prev.id != target.id)) {
-				return plan, false
+				return noticePlan{}, false
 			}
 			target.id = firstNonEmpty(target.id, prev.id)
 			target.out = prev.out
@@ -309,7 +316,7 @@ func (t *replyTail) finish(store *StateStore, rec TurnRecord) []replyEvent {
 		return t.release()
 	}
 	plan, ok := t.plan()
-	notice := store.finishReply(rec, ok)
+	notice := store.finishTextReply(rec, ok, plan.target.text.String())
 	if notice == nil {
 		return t.release()
 	}

@@ -119,8 +119,11 @@ func TestPerAccountIsolation_NoCrossContaminationOrFalseRecovery(t *testing.T) {
 	emitSafety.Store(true)
 	advance(time.Hour)
 	rawARecovered := sendAs("sk-account-A")
-	if strings.Contains(rawARecovered, "恢复") || strings.Contains(rawARecovered, "降智") {
-		t.Fatalf("expected unmodified reply on recovery, got: %s", rawARecovered)
+	if !strings.Contains(rawARecovered, "✅ **已恢复正常**") || strings.Contains(rawARecovered, "降智") {
+		t.Fatalf("expected recovery for account A, got: %s", rawARecovered)
+	}
+	if strings.Contains(sendAs("sk-account-A"), "恢复") {
+		t.Fatal("second normal reply on A showed recovery")
 	}
 }
 

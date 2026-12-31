@@ -122,7 +122,7 @@ func TestDamagedStateIsNotOverwritten(t *testing.T) {
 	}
 }
 
-func TestRepeatedMissingEveryReplyAndSilentRecovery(t *testing.T) {
+func TestRepeatedMissingEveryReplyAndOneRecovery(t *testing.T) {
 	s, _ := NewStateStore("", "", "")
 	r := benchmarkRecord(1)
 	r.Signal = SignalMissing
@@ -137,9 +137,7 @@ func TestRepeatedMissingEveryReplyAndSilentRecovery(t *testing.T) {
 		}
 	}
 	r.Signal = SignalOn
-	if got := s.finishReply(r, true); got != nil {
-		t.Fatal("default recovery must be silent")
-	}
+	requireRecovery(t, s.finishReply(r, true))
 	if s.finishReply(r, true) != nil {
 		t.Fatal("duplicate recovery")
 	}

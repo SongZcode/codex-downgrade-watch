@@ -52,6 +52,7 @@ const (
 	AlertMissing       AlertKind = "signal_missing"
 	AlertStillMissing  AlertKind = "signal_still_missing"
 	AlertModelMismatch AlertKind = "model_mismatch"
+	AlertRecovered     AlertKind = "recovered"
 
 	AlertSimulated AlertKind = "simulated"
 )
@@ -117,6 +118,7 @@ type AccountState struct {
 	LastSignalMissingSince  string    `json:"last_signal_missing_since,omitempty"`
 	LastAlertedAt           string    `json:"last_alerted_at,omitempty"`
 	LastAlertKind           AlertKind `json:"last_alert_kind,omitempty"`
+	RecoveryPendingAt       string    `json:"recovery_pending_at,omitempty"`
 	Retesting               bool      `json:"retesting,omitempty"`
 	RetestRequestedAt       string    `json:"retest_requested_at,omitempty"`
 
@@ -580,6 +582,9 @@ func (s *StateStore) setAlertPolicy(enabled bool, changesOnly *bool) StateSnapsh
 	s.snapshot.InlineAlertsDisabled = !enabled
 	if !enabled {
 		s.snapshot.PendingSimulation = ""
+		for _, account := range s.snapshot.Accounts {
+			account.RecoveryPendingAt = ""
+		}
 	}
 	s.snapshot.UpdatedAt = s.now().Format(time.RFC3339)
 	_ = s.persistLocked()
@@ -668,15 +673,31 @@ func (s *StateStore) peekAlert(rec TurnRecord) (AlertKind, string) {
 	return s.peekAlertLocked(rec)
 }
 
-// DowngradeNotice is shared by all downgrade causes. Keep the reason and
-// duration in diagnostics so each reply ends with the same single line.
+// The panel reports the current state, while replies distinguish a recovery
+// from an ordinary healthy turn. Keep the same text across all transports.
 const (
 	DowngradeNotice    = "⚠️ **" + titleDowngraded + "**"
 	downgradeFooter    = "\n\n" + DowngradeNotice
+	RecoveryNotice     = "✅ **已恢复正常**"
+	recoveredFooter    = "\n\n" + RecoveryNotice
 	simMissingFooter   = "\n\n> ⚠️ **" + titleDowngraded + "（演练）**"
 	simStillFooter     = "\n\n> ⚠️ **降智持续中（演练）**"
 	simRecoveredFooter = "\n\n> ✅ **已恢复正常（演练）**"
 )
+
+// A lower reported model and a confirmed chain of missing signals both
+// start the same recovery window. A single missing signal never starts it.
+func (r *TurnRecord) downgraded() bool {
+	return r != nil && (r.Verdict == VerdictSignalMissing || r.Verdict == VerdictModelMismatch && r.lowerReportedModel())
+}
+
+func (a *AccountState) recoveryPending(now time.Time) bool {
+	if a == nil || a.RecoveryPendingAt == "" {
+		return false
+	}
+	t, err := time.Parse(time.RFC3339, a.RecoveryPendingAt)
+	return err == nil && !now.Before(t) && now.Sub(t) <= MissChainTTL
+}
 
 func (s *StateStore) peekAlertLocked(rec TurnRecord) (AlertKind, string) {
 	if rec.routeID != s.routeID || s.snapshot.InlineAlertsDisabled {
@@ -701,8 +722,13 @@ func (s *StateStore) peekAlertLocked(rec TurnRecord) (AlertKind, string) {
 	case "recovered":
 		return AlertSimulated, simRecoveredFooter
 	}
-	same := sameWindow(lastEvaluation(acct), rec, s.now())
+	now := s.now()
+	same := sameWindow(lastEvaluation(acct), rec, now)
 	switch rec.Verdict {
+	case VerdictNormal:
+		if same && acct.recoveryPending(now) {
+			return AlertRecovered, recoveredFooter
+		}
 	case VerdictModelMismatch:
 		if rec.lowerReportedModel() && (!s.snapshot.ChangesOnly || !same || acct.LastAlertKind != AlertModelMismatch) {
 			return AlertModelMismatch, downgradeFooter
@@ -743,6 +769,13 @@ func (s *StateStore) recordIfSilent(rec TurnRecord) bool {
 // Commit the notice and the completed observation together. Concurrent replies
 // with the same turn ID cannot both claim a notice. No network I/O runs under this lock.
 func (s *StateStore) finishReply(rec TurnRecord, canNotify bool) *turnAlertInjector {
+	return s.finishTextReply(rec, canNotify, "")
+}
+
+func (s *StateStore) finishTextReply(rec TurnRecord, canNotify bool, reply string) *turnAlertInjector {
+	// An upstream formatter may already have added the exact footer. Count
+	// that delivery only for a genuine recovery on this account and route.
+	alreadyRecovered := !canNotify && endsInNotice(strings.TrimSpace(reply), RecoveryNotice)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var inj *turnAlertInjector
@@ -752,6 +785,10 @@ func (s *StateStore) finishReply(rec TurnRecord, canNotify bool) *turnAlertInjec
 			inj = &turnAlertInjector{kind: kind, text: text}
 		}
 		rec.AlertKind = kind
+	} else if alreadyRecovered {
+		if kind, _ := s.peekAlertLocked(rec); kind == AlertRecovered {
+			rec.AlertKind = kind
+		}
 	}
 	s.recordLocked(rec)
 	return inj
@@ -795,6 +832,15 @@ func (s *StateStore) applyRecordLocked(acct *AccountState, prev *TurnRecord, sam
 			same = false
 		}
 		acct.EffortIssue = ""
+		// Consume recovery only when a notice was actually added. Structured
+		// output may establish a normal result without being safe to edit.
+		// Journal replay follows the saved alert kind, not the current clock.
+		if !same || s.snapshot.InlineAlertsDisabled || rec.AlertKind == AlertRecovered {
+			acct.RecoveryPendingAt = ""
+		}
+		if !s.snapshot.InlineAlertsDisabled && rec.downgraded() {
+			acct.RecoveryPendingAt = rec.Timestamp
+		}
 		// Retain an alert only while its exact condition is uninterrupted.
 		continuing := (rec.Verdict == VerdictSignalMissing && acct.LastAlertKind == AlertMissing) ||
 			(rec.Verdict == VerdictModelMismatch && acct.LastAlertKind == AlertModelMismatch && rec.lowerReportedModel())
@@ -863,6 +909,7 @@ func (s *StateStore) retestAccount(key string) (StateSnapshot, bool) {
 	}
 	acct.LastAlertedAt = ""
 	acct.LastAlertKind = AlertNone
+	acct.RecoveryPendingAt = ""
 	acct.SignalMissingSince, acct.LastSignalMissingSince, acct.RecoveredAt = "", "", ""
 	acct.EffortIssue = ""
 	acct.Retesting = true

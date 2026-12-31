@@ -15,6 +15,10 @@ func (s *StateStore) SelectRoute(key, id, upstream string, reset bool) {
 	}
 	s.snapshot.SelectedRoute, s.snapshot.UpstreamURL = key, upstream
 	s.snapshot.RoutePending = true
+	// A new provider or login must not inherit any queued recovery.
+	for _, account := range s.snapshot.Accounts {
+		account.RecoveryPendingAt = ""
+	}
 	s.snapshot.PendingSimulation = ""
 	s.hidePreviousRouteLocked()
 	_ = s.persistLocked()
@@ -39,6 +43,7 @@ func resetWindow(a *AccountState) {
 	}
 	a.LastAlertKind, a.LastAlertedAt, a.SignalMissingSince = AlertNone, "", ""
 	a.ConsecutiveMisses = 0
+	a.RecoveryPendingAt = ""
 }
 
 func (v *StateSnapshot) Outcome() Outcome {

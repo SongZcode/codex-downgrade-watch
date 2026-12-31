@@ -170,8 +170,8 @@ func TestInlineAlert_HTTPFullLifecycle_SkipToolsRepeatAndRecover(t *testing.T) {
 	advance(time.Hour)
 	rawRecover := call()
 	deltasRec := assertMonotonicSSE(t, rawRecover)
-	if rawRecover != rawNormal || strings.Join(deltasRec, "") != "Hello world" {
-		t.Fatalf("expected unmodified recovery reply, got %q", strings.Join(deltasRec, ""))
+	if strings.Join(deltasRec, "") != "Hello world\n\n✅ **已恢复正常**" {
+		t.Fatalf("expected first recovery footer, got %q", strings.Join(deltasRec, ""))
 	}
 
 	// 8. Subsequent normal turn -> back to 100% silent invisible mode!

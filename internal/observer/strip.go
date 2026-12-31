@@ -31,10 +31,10 @@ var alertBlockPrefixes = []string{
 	"\n\n> ⚠️ *刚才这轮疑似命中了中转池里的降智号",
 }
 
-// Only strip exact notices, including those in conversations started before v1.7.3.
+// Only strip exact notices, including those in conversations started before v1.7.4.
 // Legacy text is input-only. It must never be used to compose a new alert.
 var alertSuffixes = [...]string{
-	downgradeFooter,
+	downgradeFooter, recoveredFooter,
 	simMissingFooter, simStillFooter, simRecoveredFooter,
 	"\n\n> ⚠️ **已检测到降智** · 连续两轮异常。",
 	"\n\n> ⚠️ **已检测到降智** · 返回型号低于所选型号。",
@@ -48,15 +48,15 @@ var alertSuffixes = [...]string{
 }
 
 // New notices are plain Markdown. Older versions used quoted lines. JSON
-// encoders may escape the warning sign, line breaks or the quote marker.
+// encoders may escape either symbol, line breaks or the quote marker.
 func mayContainInjectedAlert(raw []byte) bool {
 	if bytes.IndexByte(raw, '\\') < 0 {
 		return false
 	}
-	if bytes.Contains(raw, []byte(`\n\n⚠`)) || bytes.Contains(raw, []byte(`\n\n>`)) || bytes.Contains(raw, []byte(`---\n>`)) {
+	if bytes.Contains(raw, []byte(`\n\n⚠`)) || bytes.Contains(raw, []byte(`\n\n✅`)) || bytes.Contains(raw, []byte(`\n\n>`)) || bytes.Contains(raw, []byte(`---\n>`)) {
 		return true
 	}
-	return bytes.Contains(raw, []byte(`\u26a0`)) || bytes.Contains(raw, []byte(`\u26A0`)) ||
+	return bytes.Contains(raw, []byte(`\u2705`)) || bytes.Contains(raw, []byte(`\u26a0`)) || bytes.Contains(raw, []byte(`\u26A0`)) ||
 		bytes.Contains(raw, []byte(`\u003`)) || bytes.Contains(raw, []byte(`\u000`))
 }
 

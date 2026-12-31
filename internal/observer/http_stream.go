@@ -245,10 +245,13 @@ func (p *Proxy) appendJSONNotice(raw []byte, rec TurnRecord) []byte {
 	// Check byte offsets before committing an alert. A conflicting summary
 	// or machine-readable output must reach the caller unmodified.
 	end := slot.Index + len(slot.Raw)
-	eligible := ok && root.Get("output").IsArray() && !root.Get("output_text").Exists() &&
-		slot.Index >= 0 && end <= len(raw) && len(slot.Raw) >= 2 && string(raw[slot.Index:end]) == slot.Raw &&
-		canAppendNotice(slot.String())
-	notice := p.store.finishReply(rec, eligible)
+	if !ok || !root.Get("output").IsArray() || root.Get("output_text").Exists() ||
+		slot.Index < 0 || end > len(raw) || len(slot.Raw) < 2 || string(raw[slot.Index:end]) != slot.Raw {
+		p.store.finishReply(rec, false)
+		return nil
+	}
+	reply := slot.String()
+	notice := p.store.finishTextReply(rec, canAppendNotice(reply), reply)
 	if notice == nil {
 		return nil
 	}

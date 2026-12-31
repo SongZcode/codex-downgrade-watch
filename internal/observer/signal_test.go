@@ -586,11 +586,13 @@ func TestWebSocketRelayHandshakeTurnStateDetectsMissingSignal(t *testing.T) {
 	if out := runTurn(false); !strings.Contains(out, "已检测到降智") {
 		t.Fatalf("turn 2 expected missing-signal alert, got %q (snap=%+v)", out, s.Snapshot())
 	}
-	// Repeated misses alert on every reply. Normal replies immediately go quiet.
+	// Repeated misses always alert and only the first normal reply shows recovery.
 	for i, on := range []bool{false, true, true, false, false} {
 		want := "hello"
 		if i == 0 || i == 4 {
 			want += downgradeFooter
+		} else if i == 1 {
+			want += recoveredFooter
 		}
 		if out := runTurn(on); out != want {
 			t.Fatalf("on=%t got %q, want %q", on, out, want)
@@ -662,7 +664,7 @@ func TestCommentaryPlusFinalAnswerAndWebSearchObserved(t *testing.T) {
 	}
 }
 
-func TestRecoveryStaysSilentAfterCodeBlockTurn(t *testing.T) {
+func TestRecoveryWaitsForFirstWritableTurn(t *testing.T) {
 	s, _ := NewStateStore("", "", "")
 	s.SetAlertPolicy(false)
 	advance := useTestClock(s, time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC))
@@ -674,13 +676,15 @@ func TestRecoveryStaysSilentAfterCodeBlockTurn(t *testing.T) {
 		t.Fatalf("expected AlertMissing on 2nd miss, got %+v", inj)
 	}
 
-	// A normal code block must not schedule a message on the next prose reply.
+	// Defer the one notice if the first normal answer cannot be modified.
 	ok := TurnRecord{Upstream: "chatgpt.com", RequestedModel: "gpt-6.3-astra", Transport: "websocket", MetadataObserved: true, SafetyBufferingEnabled: true, Signal: SignalOn}
 	advance(time.Minute)
 	if inj := s.finishReply(ok, false); inj != nil {
 		t.Fatalf("expected nil injector when canNotify=false")
 	}
 
+	advance(time.Minute)
+	requireRecovery(t, s.finishReply(ok, true))
 	for range 3 {
 		advance(time.Minute)
 		if n := s.finishReply(ok, true); n != nil {
